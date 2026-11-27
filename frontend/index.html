@@ -1872,11 +1872,93 @@
     attributionControl: false
   });
 
+  window.__galeMap = map;  // headless screenshot checks (KICKOFF item C)
   map.addControl(new maplibregl.AttributionControl({ compact: true, customAttribution: '© CARTO © OSM' }), 'bottom-left');
   map.addControl(new maplibregl.NavigationControl({ showCompass: true }), 'bottom-right');
 
   // ─── Tile Base URL (Cloudflare R2) ────────────
   const TILE_BASE = 'https://pub-9975b1cfcbf9480f9e1333c7e208a6ce.r2.dev';
+
+  // ─── HRRR images: one web-mercator PNG per layer per forecast hour ───
+  // Key img/<variable>/fHH-<size>.png, same key every run (pipeline overwrites,
+  // never deletes). Extent and sizes must match worker/process.py.
+  const IMG_BOUNDS = [-130, 20, -60, 55];                    // W, S, E, N
+  const IMG_HI_WIDTH = 3600;                                 // lo is 850 px (wind 450)
+  // ASSUMPTION: the lo image is sharp enough below map zoom 5 (raster tiles up to
+  //   z5 are cut from it); from zoom 5 (tile z6+) the 3600 px image takes over.
+  //   Wind particles (z < 5) and streamlines (z >= 5) switch at the same zoom.
+  // KPI: z4 / z8 screenshots vs the tiled site (shots-2026-11-26); lo payload < 100 KB.
+  // CHECK: when IMG widths change in worker/process.py.
+  const IMG_HI_ZOOM = 5;
+  let imgVersion = '';  // HRRR run id (images.version in temperature/metadata.json)
+  function imgSize() { return map.getZoom() >= IMG_HI_ZOOM ? 'hi' : 'lo'; }
+  function imgUrl(variable, hour, size, version) {
+    const hh = String(hour).padStart(2, '0');
+    const v = version === undefined ? imgVersion : version;
+    return `${TILE_BASE}/img/${variable}/f${hh}-${size || imgSize()}.png` + (v ? `?v=${v}` : '');
+  }
+  const imgMercY = lat => Math.log(Math.tan(Math.PI / 4 + lat * Math.PI / 360));
+  // lng/lat -> pixel in an image of w x h covering IMG_BOUNDS (null if outside)
+  function imgPixel(lng, lat, w, h) {
+    const fx = (lng - IMG_BOUNDS[0]) / (IMG_BOUNDS[2] - IMG_BOUNDS[0]);
+    const fy = (imgMercY(IMG_BOUNDS[3]) - imgMercY(lat)) / (imgMercY(IMG_BOUNDS[3]) - imgMercY(IMG_BOUNDS[1]));
+    if (!(fx >= 0 && fx < 1 && fy >= 0 && fy < 1)) return null;
+    return { px: Math.floor(fx * w), py: Math.floor(fy * h) };
+  }
+  // Decoded <img> per URL, small LRU (a hi image decodes to ~34 MB, the browser owns it)
+  const imgCache = new Map();
+  function loadImage(url) {
+    if (imgCache.has(url)) {
+      const p = imgCache.get(url); imgCache.delete(url); imgCache.set(url, p); return p;
+    }
+    const p = new Promise(resolve => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => resolve(img);
+      img.onerror = () => { imgCache.delete(url); resolve(null); };
+      img.src = url;
+    });
+    imgCache.set(url, p);
+    while (imgCache.size > 8) imgCache.delete(imgCache.keys().next().value);
+    return p;
+  }
+
+  // ─── galeimg:// : z/x/y raster tiles cut, in the browser, from the one image ───
+  // MapLibre 4.7.1 draws `image` sources wrong under terrain (measured 2026-11-27:
+  // effective alpha 0.85 instead of 0.55, and the image clipped at the -90 deg tile
+  // edge at z4; correct with terrain off). So each layer-hour is still ONE download,
+  // and MapLibre still sees ordinary 256 px raster tiles. Tile z <= 5 is cut from the
+  // lo image, z >= 6 from hi (map zoom 5 = tile z6 = IMG_HI_ZOOM).
+  function imgTiles(variable, hour) {
+    return [`galeimg://${variable}/${hour}/{z}/{x}/{y}?v=${imgVersion}`];
+  }
+  const imgMerc01 = lat => (1 - imgMercY(lat) / Math.PI) / 2;
+  maplibregl.addProtocol('galeimg', async (params) => {
+    const m = params.url.match(/^galeimg:\/\/([a-z]+)\/(\d+)\/(\d+)\/(\d+)\/(\d+)\?v=(\w*)/);
+    if (!m) throw new Error('bad galeimg url');
+    const [variable, hour, z, x, y] = [m[1], +m[2], +m[3], +m[4], +m[5]];
+    const img = await loadImage(imgUrl(variable, hour, z >= 6 ? 'hi' : 'lo', m[6]));
+    const T = 256, n = 2 ** z;
+    const c = document.createElement('canvas');
+    c.width = T; c.height = T;
+    if (img) {
+      const W = img.naturalWidth, H = img.naturalHeight;
+      const ix0 = (IMG_BOUNDS[0] + 180) / 360, ix1 = (IMG_BOUNDS[2] + 180) / 360;
+      const iy0 = imgMerc01(IMG_BOUNDS[3]), iy1 = imgMerc01(IMG_BOUNDS[1]);
+      // intersection of this tile with the image, in world [0,1] mercator
+      const ax0 = Math.max(x / n, ix0), ax1 = Math.min((x + 1) / n, ix1);
+      const ay0 = Math.max(y / n, iy0), ay1 = Math.min((y + 1) / n, iy1);
+      if (ax1 > ax0 && ay1 > ay0) {
+        const ctx = c.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(img,
+          (ax0 - ix0) / (ix1 - ix0) * W, (ay0 - iy0) / (iy1 - iy0) * H,
+          (ax1 - ax0) / (ix1 - ix0) * W, (ay1 - ay0) / (iy1 - iy0) * H,
+          (ax0 * n - x) * T, (ay0 * n - y) * T, (ax1 - ax0) * n * T, (ay1 - ay0) * n * T);
+      }
+    }
+    return { data: await createImageBitmap(c) };
+  });
 
   // ─── HRRR Crossfade State ───────────────────
   let currentTempSourceId = 'temperature-tiles';
@@ -1900,41 +1982,20 @@
   function windTilePath(fhour) {
     return fhour === 0 ? 'wind' : `wind-f${String(fhour).padStart(2, '0')}`;
   }
-  // ─── Forecast Tile Prefetch Buffer ──────────
-  // Preloads forecast tile images into browser cache so playback doesn't stall
-  // on hour boundaries. Warms tiles for the visible viewport at current zoom.
+  // ─── Forecast Prefetch Buffer ──────────
+  // Warms the next forecast hours' images (one file per layer-hour) into the
+  // browser cache so playback doesn't stall on hour boundaries.
   const prefetchedHours = new Set();
   let prefetchQueue = [];
   let prefetching = false;
 
   function prefetchForecastTiles(startHour, count) {
-    const z = Math.min(6, Math.round(map.getZoom()));
-    const bounds = map.getBounds();
-    // Calculate tile coords for visible viewport
-    const tiles = [];
-    for (let tz = Math.max(2, z - 1); tz <= z; tz++) {
-      const n = Math.pow(2, tz);
-      const xMin = Math.max(0, Math.floor((bounds.getWest() + 180) / 360 * n));
-      const xMax = Math.min(n - 1, Math.floor((bounds.getEast() + 180) / 360 * n));
-      const yMin = Math.max(0, Math.floor((1 - Math.log(Math.tan(bounds.getNorth() * Math.PI / 180) + 1 / Math.cos(bounds.getNorth() * Math.PI / 180)) / Math.PI) / 2 * n));
-      const yMax = Math.min(n - 1, Math.floor((1 - Math.log(Math.tan(bounds.getSouth() * Math.PI / 180) + 1 / Math.cos(bounds.getSouth() * Math.PI / 180)) / Math.PI) / 2 * n));
-      for (let x = xMin; x <= xMax; x++) {
-        for (let y = yMin; y <= yMax; y++) {
-          tiles.push({ z: tz, x, y });
-        }
-      }
-    }
-
+    const size = imgSize();
     for (let h = startHour; h < Math.min(19, startHour + count); h++) {
-      if (prefetchedHours.has(h)) continue;
-      prefetchedHours.add(h);
-      // Include WIND (was temp+precip only) so wind futurecast playback is smooth too.
-      const tileLayers = [tempTilePath(h), precipTilePath(Math.max(1, h)), windTilePath(h)];
-      for (const layer of tileLayers) {
-        for (const t of tiles) {
-          prefetchQueue.push(`${TILE_BASE}/${layer}/${t.z}/${t.x}/${t.y}.png`);
-        }
-      }
+      const k = `${size}:${h}`;
+      if (prefetchedHours.has(k)) continue;
+      prefetchedHours.add(k);
+      prefetchQueue.push(imgUrl('temperature', h, size), imgUrl('precipitation', Math.max(1, h), size));
     }
     drainPrefetch();
   }
@@ -1984,23 +2045,16 @@
   }
 
   function updateForecastSources() {
-    const ts = Date.now();
     if (map.getSource(currentTempSourceId)) {
-      map.getSource(currentTempSourceId).setTiles([
-        `${TILE_BASE}/${tempTilePath(fcLowerHour)}/{z}/{x}/{y}.png?_=${ts}`
-      ]);
+      map.getSource(currentTempSourceId).setTiles(imgTiles('temperature', fcLowerHour));
     }
     if (map.getSource(currentTempF01SourceId)) {
-      map.getSource(currentTempF01SourceId).setTiles([
-        `${TILE_BASE}/${tempTilePath(fcUpperHour)}/{z}/{x}/{y}.png?_=${ts}`
-      ]);
+      map.getSource(currentTempF01SourceId).setTiles(imgTiles('temperature', fcUpperHour));
     }
     // Swap precip source to nearest forecast hour
     const precipH = Math.max(1, Math.round(forecastHourFrac) || 1);
     if (map.getSource('precip-forecast')) {
-      map.getSource('precip-forecast').setTiles([
-        `${TILE_BASE}/${precipTilePath(precipH)}/{z}/{x}/{y}.png?_=${ts}`
-      ]);
+      map.getSource('precip-forecast').setTiles(imgTiles('precipitation', precipH));
     }
     // Prefetch the next 3 hours ahead of current position
     prefetchForecastTiles(fcUpperHour + 1, 3);
@@ -2200,7 +2254,7 @@
         vec4 vSamp = texture2D(u_wind_v, uv);
         if (uSamp.a > 0.1 && vSamp.a > 0.1) {
           float u = uSamp.r * 80.0 - 40.0;
-          float v = vSamp.r * 80.0 - 40.0;
+          float v = vSamp.g * 80.0 - 40.0;
           wind = vec2(u, -v);
         }
       }
@@ -2243,7 +2297,7 @@
         vec4 vSamp = texture2D(u_wind_v, wuv);
         if (uSamp.a > 0.1 && vSamp.a > 0.1) {
           float u = uSamp.r * 80.0 - 40.0;
-          float v = vSamp.r * 80.0 - 40.0;
+          float v = vSamp.g * 80.0 - 40.0;
           v_speed = length(vec2(u, v));
         }
       }
@@ -2278,13 +2332,9 @@
   function createWindParticleLayer() {
     let windLoaded = false, cameraMoving = false, windLoadedTime = 0;
     let upProg, drProg, scProg;
-    let wuTex, wvTex, crTex, pTex0, pTex1, sTex0, sTex1;
+    let wuTex, crTex, pTex0, pTex1, sTex0, sTex1;
     let qBuf, iPtBuf, fbo;
     let pIdx = 0, sIdx = 0, mapR, glR, cw = 0, ch = 0;
-    // Dynamic wind texture bounds — updated when tiles reload
-    let WB = { x0: 1/8, y0: 2/8, x1: 3/8, y1: 4/8 };
-    let currentWindTileKey = ''; // cache key to avoid redundant reloads
-    let windReloadTimer = null;
 
     // Convert lat/lng to Mercator [0,1] coordinates
     const toMercX = lng => (lng + 180) / 360;
@@ -2292,75 +2342,34 @@
       const r = lat * Math.PI / 180;
       return (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2;
     };
+    // Wind texture = img/wind/f00-<size>.png: R = u, G = v (byte/255*80-40 m/s),
+    // covering IMG_BOUNDS. Both shader samplers read this one texture.
+    const WB = { x0: toMercX(IMG_BOUNDS[0]), y0: toMercY(IMG_BOUNDS[3]),
+                 x1: toMercX(IMG_BOUNDS[2]), y1: toMercY(IMG_BOUNDS[1]) };
+    let windUrl = '';  // URL whose pixels are in the texture (or loading)
 
-    // Get tile coverage for viewport at given zoom level
-    function getTileCoverage(bounds, tileZoom) {
-      const gridSize = Math.pow(2, tileZoom);
-      const west = bounds.getWest(), east = bounds.getEast();
-      const north = bounds.getNorth(), south = bounds.getSouth();
-      const x0 = Math.max(0, Math.floor(toMercX(west) * gridSize));
-      const x1 = Math.min(gridSize - 1, Math.floor(toMercX(east) * gridSize));
-      const y0 = Math.max(0, Math.floor(toMercY(north) * gridSize));
-      const y1 = Math.min(gridSize - 1, Math.floor(toMercY(south) * gridSize));
-      const tiles = [];
-      for (let y = y0; y <= y1; y++)
-        for (let x = x0; x <= x1; x++)
-          tiles.push({ x, y, z: tileZoom });
-      return { tiles, x0, y0, x1, y1, gridSize };
+    // lo below IMG_HI_ZOOM (particle range), hi from it (streamlines), lo if the
+    // GPU cannot hold a 3600 px texture
+    function wantedWindSize(gl) {
+      return gl.getParameter(gl.MAX_TEXTURE_SIZE) < IMG_HI_WIDTH ? 'lo' : imgSize();
     }
 
-    function loadWind(gl, tileZoom) {
-      // Always load z3 CONUS — 4 tiles, guaranteed to exist, full coverage
-      tileZoom = 3;
-      const coverage = {
-        tiles: [{x:1,y:2,z:3},{x:2,y:2,z:3},{x:1,y:3,z:3},{x:2,y:3,z:3}],
-        x0: 1, y0: 2, x1: 2, y1: 3, gridSize: 8
-      };
-      const { tiles, x0, y0, x1, y1, gridSize } = coverage;
-      if (tiles.length === 0) return;
-
-      // Cache key — skip reload if same tiles
-      const key = `${tileZoom}:${x0},${y0}-${x1},${y1}`;
-      if (key === currentWindTileKey && windLoaded) return;
-      currentWindTileKey = key;
-
-      // Update texture bounds in Mercator [0,1] space
-      WB = { x0: x0 / gridSize, y0: y0 / gridSize, x1: (x1 + 1) / gridSize, y1: (y1 + 1) / gridSize };
-
-      const cols = x1 - x0 + 1, rows = y1 - y0 + 1;
-      const canW = cols * 256, canH = rows * 256;
-      const can = document.createElement('canvas');
-      can.width = canW; can.height = canH;
-      const cx = can.getContext('2d');
-
-      function stitch(layer) {
-        return new Promise(res => {
-          let n = 0; const imgs = new Array(tiles.length);
-          tiles.forEach((t, i) => {
-            const img = new Image(); img.crossOrigin = 'anonymous';
-            img.onload = () => { imgs[i] = img; if (++n === tiles.length) finish(); };
-            img.onerror = () => { imgs[i] = null; if (++n === tiles.length) finish(); };
-            img.src = `${TILE_BASE}/${layer}/${t.z}/${t.x}/${t.y}.png`;
-          });
-          function finish() {
-            cx.clearRect(0, 0, canW, canH);
-            tiles.forEach((t, i) => {
-              if (!imgs[i]) return; // skip failed tiles gracefully
-              const dx = (t.x - x0) * 256, dy = (t.y - y0) * 256;
-              cx.drawImage(imgs[i], dx, dy);
-            });
-            res(cx.getImageData(0, 0, canW, canH));
-          }
-        });
-      }
-      Promise.all([stitch('wind-u'), stitch('wind-v')]).then(([uD, vD]) => {
-        if (!uD || !vD) { console.warn('Wind particles: U/V tiles not available'); return; }
+    function loadWind(gl) {
+      const url = imgUrl('wind', 0, wantedWindSize(gl));
+      if (url === windUrl) return;
+      windUrl = url;
+      loadImage(url).then(img => {
+        if (url !== windUrl) return;  // superseded by a later zoom / run
+        if (!img) { console.warn('Wind particles: wind image not available'); windUrl = ''; return; }
+        const can = document.createElement('canvas');
+        can.width = img.naturalWidth; can.height = img.naturalHeight;
+        const cx = can.getContext('2d');
+        cx.drawImage(img, 0, 0);
+        const d = cx.getImageData(0, 0, can.width, can.height);
         gl.bindTexture(gl.TEXTURE_2D, wuTex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, canW, canH, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(uD.data.buffer));
-        gl.bindTexture(gl.TEXTURE_2D, wvTex);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, canW, canH, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(vD.data.buffer));
-        // Store raw data for streamline CPU sampling
-        windFieldData = { uData: uD.data, vData: vD.data, width: canW, height: canH, wb: {...WB} };
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, can.width, can.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(d.data.buffer));
+        // Raw pixels for the streamline tracer's CPU sampling
+        windFieldData = { data: d.data, width: can.width, height: can.height, wb: {...WB} };
         windLoaded = true;
         windLoadedTime = performance.now();
         clearTrails();
@@ -2368,12 +2377,6 @@
         if (mapR) mapR.triggerRepaint();
       });
     }
-
-    // Always use z3 CONUS tiles — 4 tiles, full coverage, no gaps
-    function getWindTileZoom() { return 3; }
-
-    // No-op: wind tiles are loaded once at z6 and never change
-    function checkWindReload() {}
 
     function makeRamp(gl) {
       const px = new Uint8Array(256 * 4);
@@ -2462,7 +2465,7 @@
         scProg = glProgram(gl, W_QUAD_VS, W_SCREEN_FS);
         if (!upProg || !drProg || !scProg) return;
 
-        wuTex = glTex(gl, gl.LINEAR);  wvTex = glTex(gl, gl.LINEAR);
+        wuTex = glTex(gl, gl.LINEAR);
         crTex = glTex(gl, gl.LINEAR);
         pTex0 = glTex(gl, gl.NEAREST); pTex1 = glTex(gl, gl.NEAREST);
         sTex0 = glTex(gl, gl.LINEAR);  sTex1 = glTex(gl, gl.LINEAR);
@@ -2486,7 +2489,8 @@
           map.triggerRepaint();
         });
 
-        loadWind(gl, 3);
+        loadWind(gl);
+        map.on('zoomend', () => loadWind(gl));  // lo <-> hi at IMG_HI_ZOOM
       },
 
       render(gl, matrix) {
@@ -2510,7 +2514,7 @@
         gl.uniform1i(gl.getUniformLocation(upProg, 'u_particles'), 0);
         glBind(gl, wuTex, 1);
         gl.uniform1i(gl.getUniformLocation(upProg, 'u_wind_u'), 1);
-        glBind(gl, wvTex, 2);
+        glBind(gl, wuTex, 2);
         gl.uniform1i(gl.getUniformLocation(upProg, 'u_wind_v'), 2);
         gl.uniform2f(gl.getUniformLocation(upProg, 'u_wind_min'), WB.x0, WB.y0);
         gl.uniform2f(gl.getUniformLocation(upProg, 'u_wind_max'), WB.x1, WB.y1);
@@ -2563,7 +2567,7 @@
         gl.uniform1i(gl.getUniformLocation(drProg, 'u_particles'), 0);
         glBind(gl, wuTex, 1);
         gl.uniform1i(gl.getUniformLocation(drProg, 'u_wind_u'), 1);
-        glBind(gl, wvTex, 2);
+        glBind(gl, wuTex, 2);
         gl.uniform1i(gl.getUniformLocation(drProg, 'u_wind_v'), 2);
         glBind(gl, crTex, 3);
         gl.uniform1i(gl.getUniformLocation(drProg, 'u_color_ramp'), 3);
@@ -2602,14 +2606,14 @@
       },
 
       onRemove(map, gl) {
-        [wuTex, wvTex, crTex, pTex0, pTex1, sTex0, sTex1].forEach(t => t && gl.deleteTexture(t));
+        [wuTex, crTex, pTex0, pTex1, sTex0, sTex1].forEach(t => t && gl.deleteTexture(t));
         [qBuf, iPtBuf].forEach(b => b && gl.deleteBuffer(b));
         [upProg, drProg, scProg].forEach(p => p && gl.deleteProgram(p));
         if (fbo) gl.deleteFramebuffer(fbo);
       },
 
       reloadWind() {
-        if (glR) { windLoaded = false; currentWindTileKey = ''; loadWind(glR, getWindTileZoom()); }
+        if (glR) { windUrl = ''; loadWind(glR); }
       }
     };
   }
@@ -2645,10 +2649,9 @@
       const px = Math.floor(fx * (wf.width - 1));
       const py = Math.floor(fy * (wf.height - 1));
       const idx = (py * wf.width + px) * 4;
-      const ua = wf.uData[idx + 3], va = wf.vData[idx + 3];
-      if (ua < 25 || va < 25) return { u: 0, v: 0, speed: 0 }; // nodata
-      const u = wf.uData[idx] / 255 * 80 - 40;
-      const v = wf.vData[idx] / 255 * 80 - 40;
+      if (wf.data[idx + 3] < 25) return { u: 0, v: 0, speed: 0 }; // nodata
+      const u = wf.data[idx] / 255 * 80 - 40;
+      const v = wf.data[idx + 1] / 255 * 80 - 40;
       return { u, v, speed: Math.sqrt(u * u + v * v) };
     }
 
@@ -2868,13 +2871,13 @@
     // Terrain always on — visible when tilted, invisible when flat (0° pitch)
     try { map.setTerrain({ source: 'dem', exaggeration: 1.5 }); } catch(e) {}
 
-    // Temperature color wash — HRRR tiles from R2 (CONUS mask hides NODATA edges)
+    // Temperature color wash — HRRR image from R2 (CONUS mask hides NODATA edges)
     map.addSource('temperature-tiles', {
       type: 'raster',
-      tiles: [`${TILE_BASE}/temperature/{z}/{x}/{y}.png`],
+      tiles: imgTiles('temperature', 0),
       tileSize: 256,
-      maxzoom: 6,
-      bounds: [-126, 24, -66, 50]
+      maxzoom: 7,  // z7 tiles sample the 3600 px image at ~full resolution
+      bounds: IMG_BOUNDS
     });
 
     map.addLayer({
@@ -2890,10 +2893,10 @@
     // Temperature +1h forecast overlay (f01, starts hidden at opacity 0)
     map.addSource('temperature-f01-tiles', {
       type: 'raster',
-      tiles: [`${TILE_BASE}/temperature-f01/{z}/{x}/{y}.png`],
+      tiles: imgTiles('temperature', 1),
       tileSize: 256,
-      maxzoom: 6,
-      bounds: [-126, 24, -66, 50]
+      maxzoom: 7,  // z7 tiles sample the 3600 px image at ~full resolution
+      bounds: IMG_BOUNDS
     });
 
     map.addLayer({
@@ -2910,10 +2913,10 @@
     // HRRR Precipitation forecast overlay (futurecast radar)
     map.addSource('precip-forecast', {
       type: 'raster',
-      tiles: [`${TILE_BASE}/precipitation/{z}/{x}/{y}.png`],
+      tiles: imgTiles('precipitation', 1),
       tileSize: 256,
-      maxzoom: 6,
-      bounds: [-126, 24, -66, 50]
+      maxzoom: 7,  // z7 tiles sample the 3600 px image at ~full resolution
+      bounds: IMG_BOUNDS
     });
 
     map.addLayer({
@@ -4019,12 +4022,13 @@
     return r * 360 / 255;
   }
 
-  // Tile pixel reading via offscreen canvas
-  const tileCache = {};
+  // Pixel reading: 1x1 source-rect draw from the layer-hour image
   const offCanvas = document.createElement('canvas');
   offCanvas.width = 256; offCanvas.height = 256;
   const offCtx = offCanvas.getContext('2d', { willReadFrequently: true });
+  offCtx.imageSmoothingEnabled = false;
 
+  // Mesonet radar tiles (elevated radar) still come as z/x/y tiles
   function lngLatToTile(lng, lat, zoom) {
     const x = Math.floor((lng + 180) / 360 * (1 << zoom));
     const latRad = lat * Math.PI / 180;
@@ -4040,41 +4044,34 @@
     return { px: Math.floor(px), py: Math.floor(py) };
   }
 
+  // RGBA of one image pixel at lng/lat, or null (outside / not loaded)
+  function imagePixelAt(img, lng, lat) {
+    const p = imgPixel(lng, lat, img.naturalWidth, img.naturalHeight);
+    if (!p) return null;
+    offCtx.clearRect(0, 0, 1, 1);
+    offCtx.drawImage(img, p.px, p.py, 1, 1, 0, 0, 1, 1);
+    return offCtx.getImageData(0, 0, 1, 1).data;
+  }
+
+  // layerName: 'temperature' | 'temperature-fHH' | 'precipitation' | 'precipitation-fHH'
+  //          | 'wind' | 'wind-fHH' (speed, mph) | 'wind-direction' (deg, f00)
   function sampleTileAt(lng, lat, layerName) {
     const layerPath = layerName || 'temperature';
-    const converter = layerPath.startsWith('wind-direction') ? rgbToWindDir
-                    : layerPath.startsWith('wind') ? rgbToWindMph
-                    : layerPath.startsWith('precipitation') ? rgbToPrecipIn
-                    : rgbToTempF;  // covers 'temperature' and 'temperature-f*'
-
-    return new Promise((resolve) => {
-      const z = Math.min(Math.floor(map.getZoom()), 6);
-      if (z < 2) { resolve(null); return; }
-      const { x, y } = lngLatToTile(lng, lat, z);
-      const { px, py } = lngLatToPixelInTile(lng, lat, z, x, y);
-      if (px < 0 || px > 255 || py < 0 || py > 255) { resolve(null); return; }
-
-      const tileUrl = `${TILE_BASE}/${layerPath}/${z}/${x}/${y}.png`;
-      const cached = tileCache[tileUrl];
-      if (cached) {
-        offCtx.clearRect(0, 0, 256, 256);
-        offCtx.drawImage(cached, 0, 0);
-        const d = offCtx.getImageData(px, py, 1, 1).data;
-        resolve(d[3] > 50 ? converter(d[0], d[1], d[2]) : null);
-        return;
+    const m = layerPath.match(/-f(\d\d)$/);
+    const hour = m ? parseInt(m[1], 10) : (layerPath.startsWith('precipitation') ? 1 : 0);
+    const isDir = layerPath.startsWith('wind-direction');
+    const variable = layerPath.startsWith('wind') ? 'wind'
+                   : layerPath.startsWith('precipitation') ? 'precipitation' : 'temperature';
+    return loadImage(imgUrl(variable, hour)).then(img => {
+      if (!img) return null;
+      const d = imagePixelAt(img, lng, lat);
+      if (!d || d[3] <= 50) return null;
+      if (variable === 'wind') {
+        const u = d[0] / 255 * 80 - 40, v = d[1] / 255 * 80 - 40;
+        if (isDir) return (Math.atan2(-u, -v) * 180 / Math.PI + 360) % 360;  // from-direction
+        return Math.round(Math.sqrt(u * u + v * v) * 2.237);
       }
-
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        tileCache[tileUrl] = img;
-        offCtx.clearRect(0, 0, 256, 256);
-        offCtx.drawImage(img, 0, 0);
-        const d = offCtx.getImageData(px, py, 1, 1).data;
-        resolve(d[3] > 50 ? converter(d[0], d[1], d[2]) : null);
-      };
-      img.onerror = () => resolve(null);
-      img.src = tileUrl;
+      return variable === 'precipitation' ? rgbToPrecipIn(d[0], d[1], d[2]) : rgbToTempF(d[0], d[1], d[2]);
     });
   }
 
@@ -4512,6 +4509,7 @@
   const storedHrrr = JSON.parse(localStorage.getItem('gale_hrrr') || 'null');
   if (storedHrrr) {
     lastTempRun = storedHrrr.run;
+    imgVersion = `${storedHrrr.date}${storedHrrr.hour}`;
     document.getElementById('freshnessText').textContent =
       `HRRR ${storedHrrr.hour}Z · MRMS live`;
   }
@@ -4553,10 +4551,10 @@
 
     map.addSource(newSourceId, {
       type: 'raster',
-      tiles: [`${TILE_BASE}/${tempTilePath(fcLowerHour)}/{z}/{x}/{y}.png?_=${ts}`],
+      tiles: imgTiles('temperature', fcLowerHour),
       tileSize: 256,
-      maxzoom: 6,
-      bounds: [-126, 24, -66, 50]
+      maxzoom: 7,  // z7 tiles sample the 3600 px image at ~full resolution
+      bounds: IMG_BOUNDS
     });
 
     map.addLayer({
@@ -4581,10 +4579,10 @@
 
     map.addSource(newF01SourceId, {
       type: 'raster',
-      tiles: [`${TILE_BASE}/${tempTilePath(fcUpperHour)}/{z}/{x}/{y}.png?_=${ts}`],
+      tiles: imgTiles('temperature', fcUpperHour),
       tileSize: 256,
-      maxzoom: 6,
-      bounds: [-126, 24, -66, 50]
+      maxzoom: 7,  // z7 tiles sample the 3600 px image at ~full resolution
+      bounds: IMG_BOUNDS
     });
 
     map.addLayer({
@@ -4640,14 +4638,19 @@
 
       if (meta.hrrr_run && meta.hrrr_run !== lastTempRun) {
         lastTempRun = meta.hrrr_run;
+        imgVersion = (meta.images && meta.images.version) || `${meta.hrrr_date}${meta.hrrr_hour}`;
         // Tell service worker to purge stale tile cache
         if (navigator.serviceWorker?.controller) {
           navigator.serviceWorker.controller.postMessage('clear-tiles');
         }
-        // Clear in-memory pixel-sampling cache
-        Object.keys(tileCache).forEach(k => delete tileCache[k]);
+        // Drop decoded images of the old run
+        imgCache.clear();
+        prefetchedHours.clear();
         // Crossfade temperature raster tiles
         crossfadeTemperature(Date.now());
+        // Precip tiles of the new run (same image key, new ?v=)
+        const precipSrc = map.getSource('precip-forecast');
+        if (precipSrc) precipSrc.setTiles(imgTiles('precipitation', Math.max(1, Math.round(forecastHourFrac) || 1)));
         // Reload wind particle textures
         if (windParticleLayer && windParticleLayer.reloadWind) windParticleLayer.reloadWind();
         setTimeout(updateAllLabels, 1000);
@@ -4866,10 +4869,9 @@
         const pixel = lngLatToPixelInTile(lng, lat, z, tile.x, tile.y);
         const tileKey = `${z}/${tile.x}/${tile.y}`;
         cells.push({ lng, lat, tileKey, px: pixel.px, py: pixel.py });
+        if (isFuture) { cells[cells.length - 1].tileKey = 'img'; continue; }
         if (!tilePromises.has(tileKey)) {
-          const url = isFuture
-            ? `${TILE_BASE}/precipitation/${z}/${tile.x}/${tile.y}.png`
-            : `https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/${product}/${z}/${tile.x}/${tile.y}.png`;
+          const url = `https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/${product}/${z}/${tile.x}/${tile.y}.png`;
           tilePromises.set(tileKey, new Promise(resolve => {
             const img = new Image();
             img.crossOrigin = 'anonymous';
@@ -4881,6 +4883,9 @@
       }
     }
 
+    if (isFuture) {
+      tilePromises.set('img', loadImage(imgUrl('precipitation', Math.max(1, Math.round(forecastHourFrac) || 1))));
+    }
     Promise.all([...tilePromises.entries()].map(([k, p]) => p.then(img => [k, img]))).then(results => {
       if (!elevatedRadarOn) return;
       const tileImages = new Map(results);
@@ -4901,14 +4906,20 @@
       for (const cell of cells) {
         const img = tileImages.get(cell.tileKey);
         if (!img) continue;
-        if (cell.tileKey !== lastKey) {
-          sx.clearRect(0, 0, 256, 256);
-          sx.drawImage(img, 0, 0);
-          lastKey = cell.tileKey;
+        let d;
+        if (cell.tileKey === 'img') {
+          d = imagePixelAt(img, cell.lng, cell.lat);
+          if (!d) continue;
+        } else {
+          if (cell.tileKey !== lastKey) {
+            sx.clearRect(0, 0, 256, 256);
+            sx.drawImage(img, 0, 0);
+            lastKey = cell.tileKey;
+          }
+          const px = Math.max(0, Math.min(255, Math.round(cell.px)));
+          const py = Math.max(0, Math.min(255, Math.round(cell.py)));
+          d = sx.getImageData(px, py, 1, 1).data;
         }
-        const px = Math.max(0, Math.min(255, Math.round(cell.px)));
-        const py = Math.max(0, Math.min(255, Math.round(cell.py)));
-        const d = sx.getImageData(px, py, 1, 1).data;
         if (d[3] < 30) continue;
 
         const h = cellHash(cell.lng, cell.lat);

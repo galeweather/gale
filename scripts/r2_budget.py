@@ -8,7 +8,9 @@ July 2026 this bucket used ~3.95M Class A, so the workflow meters itself.
 
 The meter is the workflow's own work, not Cloudflare analytics (no extra token):
   * every `upload:` / `delete:` line (including `... failed:`) from aws s3 = 1 op
-  * every `aws s3 sync` lists the destination prefix: ListObjectsV2 returns at most
+    (since item C the workflow uploads with `aws s3 cp`: upload lines only, no
+    deletes, no lists, no ##SYNC markers)
+  * every `aws s3 sync` (legacy tile path, marked `##SYNC`) lists the destination prefix: ListObjectsV2 returns at most
     1,000 keys per call, so lists = ceil((local files + deletes) / 1000), plus 1
     spare call per prefix as a conservative margin (the destination holds at most
     the local set plus what sync deleted)

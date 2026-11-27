@@ -1,5 +1,5 @@
 // Gale Service Worker — tile caching + offline support
-const CACHE = 'gale-tiles-v3';
+const CACHE = 'gale-tiles-v4';
 const R2 = 'pub-9975b1cfcbf9480f9e1333c7e208a6ce.r2.dev';
 
 self.addEventListener('install', () => self.skipWaiting());
@@ -12,9 +12,11 @@ self.addEventListener('activate', (e) => e.waitUntil(
 self.addEventListener('fetch', (event) => {
   if (!event.request.url.includes(R2)) return;
 
-  // Strip cache-bust query params for consistent cache keys
+  // Strip cache-bust query params for consistent cache keys, EXCEPT HRRR images:
+  // img/<variable>/fHH-<size>.png keeps one key across runs and its ?v=<run>
+  // is what makes a new run a new cache entry.
   const cleanUrl = event.request.url.split('?')[0];
-  const cacheReq = new Request(cleanUrl);
+  const cacheReq = new Request(cleanUrl.includes('/img/') ? event.request.url : cleanUrl);
 
   if (cleanUrl.endsWith('.json')) {
     // Network-first for ALL json (metadata.json freshness AND summary/forecast.json).
@@ -32,7 +34,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Cache-first for tile PNGs (instant offline, zero network when cached)
+  // Cache-first for PNGs (instant offline, zero network when cached)
   event.respondWith(
     caches.open(CACHE).then(async c => {
       const cached = await c.match(cacheReq);
