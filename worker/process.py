@@ -1,43 +1,99 @@
-"""Gale Worker — GRIB2 processing extracted from pipeline scripts.
+"""Gale Worker: HRRR GRIB2 -> one web-mercator PNG per layer per forecast hour.
 
-Handles all layer types:
-- temperature / temperature-f01: single GRIB → gdalwarp → gdaldem → gdal2tiles
-- wind: download UGRD + VGRD → warp → gdal_calc (speed, dir) → color-relief × 4 → tiles × 4
-- precipitation: single GRIB (f01) → gdalwarp → gdaldem → gdal2tiles
-- atmosphere: 6 levels × 5 vars → binary profile.bin
+One code path for every writer (KICKOFF item C): GitHub Actions runs it through
+`worker/render_all.py`, volunteers run it through `process_packet` (Phase 1).
+
+    render_image(variable, hour, size, run=...) -> R2 key
+
+Keys are the same every run, so an upload is a pure overwrite: no deletes, no
+lists. Old z/x/y tile objects stay in the bucket (deleting them costs Class A).
+
+Layers (key = img/<variable>/fHH-<size>.png):
+- temperature    TMP 2 m, f00-f18, palette PNG along temperature_ramp.txt
+- precipitation  APCP surface hourly rate, f01-f18, palette PNG along precip_ramp.txt
+- wind           UGRD+VGRD 10 m, f00-f18, RGBA PNG: R = u, G = v
+                 (byte / 255 * 80 - 40 = m/s, same scale as the old wind-u/v tiles),
+                 B = 0, A = 255 where both are valid, 0 = no data
+- atmosphere     6 levels x 5 vars -> profile.bin (unchanged)
+
+Sizes: `lo` for the overview zooms, `hi` for close zooms (frontend swaps at
+IMG_HI_ZOOM). Extent lon -130..-60, lat 20..55, EPSG:3857, so a MapLibre `image`
+source with these four corners lines up pixel for pixel.
+
+PNG is written here with zlib (no Pillow): stdlib + numpy + GDAL CLI only.
 """
 
 import struct
 import subprocess
 import os
+import math
 import shutil
 import hashlib
+import zlib
 import numpy as np
+from datetime import datetime, timezone, timedelta
 from urllib.request import urlopen, Request
+from urllib.error import URLError
 
 RAMP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ramps")
 WORK_DIR = "/tmp/gale-worker"
 NOMADS_BASE = "https://nomads.ncep.noaa.gov/cgi-bin/filter_hrrr_2d.pl"
 NOMADS_PRS = "https://nomads.ncep.noaa.gov/cgi-bin/filter_hrrr_prs.pl"
+USER_AGENT = "Gale Weather (galeweather.com)"
+MAX_FORECAST_HOUR = 18
 
-# Atmosphere profile constants
-ATMOS_GRID_W = 281
-ATMOS_GRID_H = 141
-ATMOS_LON_MIN, ATMOS_LON_MAX = -130.0, -60.0
-ATMOS_LAT_MIN, ATMOS_LAT_MAX = 20.0, 55.0
-ATMOS_LEVELS = [1000, 925, 850, 700, 500, 250]
-ATMOS_VARS = ["TMP", "UGRD", "VGRD", "RH", "HGT"]
-ATMOS_LEVEL_NAMES = {
-    1000: "1000_mb", 925: "925_mb", 850: "850_mb",
-    700: "700_mb", 500: "500_mb", 250: "250_mb",
+# Image extent in lon/lat (the old pipeline warped to the same box before tiling).
+IMG_LON_MIN, IMG_LAT_MIN, IMG_LON_MAX, IMG_LAT_MAX = -130.0, 20.0, -60.0, 55.0
+
+# ASSUMPTION: hi = 3600 px wide matches the old z6 tile resolution (360/(64*256) =
+#   0.022 deg/px vs 70/3600 = 0.0194 deg/px), so close zooms look the same.
+#   lo width is set so the overview payload stays under 100 KB per layer-hour.
+# KPI: bytes per image printed by render_all.py; z4/z8 screenshots vs the tiled site.
+# CHECK: KICKOFF item C completion check; re-measure if a ramp or extent changes.
+IMG_WIDTHS = {"lo": 1000, "hi": 3600}
+
+LAYERS = {
+    # variable: (first forecast hour, kind)
+    "temperature": (0, "palette"),
+    "precipitation": (1, "palette"),
+    "wind": (0, "uv"),
 }
+RAMP_FILES = {
+    "temperature": "temperature_ramp.txt",
+    "precipitation": "precip_ramp.txt",
+}
+
+# Wind component byte scale, shared with the frontend shaders (u = r * 80 - 40).
+WIND_MIN, WIND_MAX = -40.0, 40.0
+
+R_EARTH = 6378137.0
+
+
+def merc_x(lon):
+    return R_EARTH * math.radians(lon)
+
+
+def merc_y(lat):
+    return R_EARTH * math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
+
+
+def image_size(size: str) -> tuple[int, int]:
+    """(width, height) for a size name; height keeps pixels square in mercator."""
+    w = IMG_WIDTHS[size]
+    span_x = merc_x(IMG_LON_MAX) - merc_x(IMG_LON_MIN)
+    span_y = merc_y(IMG_LAT_MAX) - merc_y(IMG_LAT_MIN)
+    return w, int(round(w * span_y / span_x))
+
+
+def image_key(variable: str, hour: int, size: str) -> str:
+    return f"img/{variable}/f{hour:02d}-{size}.png"
 
 
 def download(url: str, dest: str, label: str = "GRIB2"):
     """Download a file from URL to local path."""
     print(f"  Downloading {label}...")
     req = Request(url)
-    req.add_header("User-Agent", "Gale Weather (galeweather.com)")
+    req.add_header("User-Agent", USER_AGENT)
     with urlopen(req, timeout=180) as resp, open(dest, "wb") as f:
         total = 0
         while True:
@@ -58,223 +114,233 @@ def run_cmd(args: list[str], label: str):
         raise RuntimeError(f"{label} failed with code {result.returncode}")
 
 
-def count_tiles(directory: str) -> int:
-    """Count PNG files in tile directory."""
-    count = 0
-    for _, _, files in os.walk(directory):
-        count += sum(1 for f in files if f.endswith(".png"))
-    return count
-
-
-def compute_output_hash(output_dirs: list[str]) -> str:
-    """Compute deterministic SHA-256 hash of all tile outputs.
-
-    Hash = SHA-256 of sorted "relpath:filehash" pairs.
-    """
-    entries = []
-    for base_dir in sorted(output_dirs):
-        for root, dirs, files in sorted(os.walk(base_dir)):
-            dirs.sort()
-            for fname in sorted(files):
-                if not fname.endswith(".png"):
-                    continue
-                fpath = os.path.join(root, fname)
-                rel = os.path.relpath(fpath, base_dir)
-                with open(fpath, "rb") as f:
-                    fhash = hashlib.sha256(f.read()).hexdigest()
-                # Include the dir name as prefix for multi-prefix layers
-                dir_name = os.path.basename(base_dir)
-                entries.append(f"{dir_name}/{rel}:{fhash}")
-
-    entries.sort()
-    combined = "\n".join(entries)
-    return hashlib.sha256(combined.encode()).hexdigest()
-
-
 def nomads_url(date_str: str, hour_str: str, forecast_hour: str,
                variable: str, level: str) -> str:
-    """Build NOMADS filter URL for a specific HRRR variable."""
-    fhh = forecast_hour  # e.g. "f00" or "f01"
+    """Build NOMADS filter URL for a specific HRRR variable (forecast_hour like 'f00')."""
     return (
         f"{NOMADS_BASE}?dir=%2Fhrrr.{date_str}%2Fconus"
-        f"&file=hrrr.t{hour_str}z.wrfsfc{fhh}.grib2"
+        f"&file=hrrr.t{hour_str}z.wrfsfc{forecast_hour}.grib2"
         f"&var_{variable}=on&lev_{level}=on"
     )
 
 
-def _warp(grib: str, tif: str, label: str):
-    """Reproject GRIB2 → EPSG:4326 GeoTIFF, clipped to CONUS."""
-    run_cmd([
-        "gdalwarp",
-        "-t_srs", "EPSG:4326",
-        "-te", "-130", "20", "-60", "55",
-        "-ts", "3600", "1400",
-        "-r", "bilinear",
-        "-of", "GTiff",
-        grib, tif,
-    ], f"{label}: GRIB2 → GeoTIFF")
+def find_latest_hrrr_run() -> tuple[str | None, str | None]:
+    """Latest HRRR run whose f18 exists (so f00-f18 all exist)."""
+    now = datetime.now(timezone.utc)
+    for hours_ago in range(6):
+        t = now - timedelta(hours=hours_ago)
+        date_str, hour_str = t.strftime("%Y%m%d"), t.strftime("%H")
+        url = nomads_url(date_str, hour_str, f"f{MAX_FORECAST_HOUR:02d}", "TMP", "2_m_above_ground")
+        try:
+            req = Request(url, method="HEAD")
+            req.add_header("User-Agent", USER_AGENT)
+            if urlopen(req, timeout=15).status == 200:
+                print(f"Found HRRR run: {date_str} {hour_str}Z (f00-f{MAX_FORECAST_HOUR:02d} available)")
+                return date_str, hour_str
+        except (URLError, OSError):
+            continue
+    return None, None
 
 
-def _color_relief(tif: str, ramp: str, rgba: str, label: str):
-    """Apply color relief to produce RGBA GeoTIFF."""
-    run_cmd([
-        "gdaldem", "color-relief",
-        tif, ramp, rgba,
-        "-alpha", "-of", "GTiff",
-    ], f"{label}: color relief")
+# ─── GRIB -> mercator float grid (cached per run) ──────────────
+
+class Run:
+    """One HRRR run: downloads and warped grids are cached here, so the two sizes
+    of an image and the precip hour-minus-previous-hour share one download."""
+
+    def __init__(self, date_str: str, hour_str: str, work_dir: str = WORK_DIR):
+        self.date_str, self.hour_str = date_str, hour_str
+        self.work = os.path.join(work_dir, f"{date_str}{hour_str}")
+        os.makedirs(self.work, exist_ok=True)
+        self._gribs: dict = {}
+        self._grids: dict = {}
+
+    def grib(self, var: str, level: str, hour: int) -> str:
+        k = (var, level, hour)
+        if k not in self._gribs:
+            path = os.path.join(self.work, f"{var}_{hour:02d}.grib2")
+            download(nomads_url(self.date_str, self.hour_str, f"f{hour:02d}", var, level),
+                     path, f"{var} f{hour:02d}")
+            self._gribs[k] = path
+        return self._gribs[k]
+
+    def grid(self, var: str, level: str, hour: int, size: str) -> np.ndarray:
+        """Band 1 of the GRIB, warped to the image extent in EPSG:3857, float32,
+        NaN = no data. GDAL normalises GRIB units (TMP in deg C, APCP in mm)."""
+        k = (var, level, hour, size)
+        if k in self._grids:
+            return self._grids[k]
+        w, h = image_size(size)
+        raw = os.path.join(self.work, f"{var}_{hour:02d}_{size}.raw")
+        run_cmd([
+            "gdalwarp", "-overwrite",
+            "-t_srs", "EPSG:3857",
+            "-te", f"{merc_x(IMG_LON_MIN):.3f}", f"{merc_y(IMG_LAT_MIN):.3f}",
+            f"{merc_x(IMG_LON_MAX):.3f}", f"{merc_y(IMG_LAT_MAX):.3f}",
+            "-ts", str(w), str(h),
+            # average when shrinking ~3 km cells into ~7 km lo pixels; bilinear at hi
+            "-r", "average" if size == "lo" else "bilinear",
+            "-dstnodata", "-9999",
+            "-ot", "Float32", "-of", "ENVI",
+            self.grib(var, level, hour), raw,
+        ], f"{var} f{hour:02d} {size}: warp to EPSG:3857 {w}x{h}")
+        # ENVI is band-sequential: band 1 is the first w*h floats (APCP files carry
+        # two messages; band 1 is the run-total accumulation, as the old pipeline used).
+        a = np.fromfile(raw, dtype=np.float32, count=w * h).reshape(h, w)
+        for f in (raw, raw[:-4] + ".hdr", raw + ".aux.xml"):
+            if os.path.exists(f):
+                os.remove(f)
+        a = np.where((a <= -9998) | ~np.isfinite(a), np.nan, a).astype(np.float32)
+        self._grids[k] = a
+        return a
+
+    def drop_hour(self, hour: int):
+        """Free grids and GRIBs of hours before `hour` (precip needs hour - 1)."""
+        for k in [k for k in self._grids if k[2] < hour - 1]:
+            del self._grids[k]
+        for k in [k for k in self._gribs if k[2] < hour - 1]:
+            p = self._gribs.pop(k)
+            if os.path.exists(p):
+                os.remove(p)
 
 
-def _make_tiles(rgba: str, output_dir: str, label: str, resampling: str = "bilinear"):
-    """Generate XYZ slippy map tiles from RGBA GeoTIFF."""
-    if os.path.exists(output_dir):
-        shutil.rmtree(output_dir)
-    os.makedirs(output_dir, exist_ok=True)
-    run_cmd([
-        "gdal2tiles.py",
-        "--zoom=2-6",
-        "--processes=4",
-        "--resampling=" + resampling,
-        "--xyz",
-        "--exclude",
-        rgba, output_dir,
-    ], f"{label}: tiles (zoom 2-6)")
-    tc = count_tiles(output_dir)
-    print(f"  {label}: {tc} tiles")
-    return tc
+# ─── Colour ramps -> 8-bit palette ─────────────────────────────
+
+def load_ramp(name: str) -> np.ndarray:
+    """gdaldem colour file -> array of (value, r, g, b, a); `nv` row skipped."""
+    rows = []
+    with open(os.path.join(RAMP_DIR, name)) as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) < 5 or parts[0] == "nv":
+                continue
+            rows.append([float(p) for p in parts[:5]])
+    return np.array(rows, dtype=np.float64)
 
 
-def process_temperature(date_str: str, hour_str: str, forecast_hour: str = "f00") -> tuple[list[str], str]:
-    """Process temperature layer. Returns (output_dirs, hash)."""
-    tag = "temperature" if forecast_hour == "f00" else "temperature-f01"
-    work = os.path.join(WORK_DIR, tag)
-    os.makedirs(work, exist_ok=True)
-
-    grib = os.path.join(work, "tmp.grib2")
-    tif = os.path.join(work, "tmp.tif")
-    rgba = os.path.join(work, "tmp_rgba.tif")
-    output_dir = os.path.join(work, "tiles")
-
-    url = nomads_url(date_str, hour_str, forecast_hour, "TMP", "2_m_above_ground")
-    download(url, grib, f"TMP {forecast_hour}")
-    _warp(grib, tif, tag)
-    _color_relief(tif, os.path.join(RAMP_DIR, "temperature_ramp.txt"), rgba, tag)
-    _make_tiles(rgba, output_dir, tag)
-
-    result_hash = compute_output_hash([output_dir])
-
-    # Cleanup intermediate
-    for f in [grib, tif, rgba]:
-        if os.path.exists(f):
-            os.remove(f)
-
-    return [output_dir], result_hash
+def ramp_palette(ramp: np.ndarray):
+    """Index 0 = no data (transparent). Indices 1..255 sit evenly along the ramp,
+    the same number per ramp segment, so every colour is one gdaldem would have
+    produced (linear between entries) and the frontend's colour-to-value lookup
+    still lands on the ramp. Returns (palette 256x3 uint8, alpha 256 uint8)."""
+    nseg = len(ramp) - 1
+    t = np.linspace(0, nseg, 255)
+    pal = np.zeros((256, 3), np.uint8)
+    alpha = np.zeros(256, np.uint8)
+    seg = np.arange(len(ramp))
+    for c in range(4):
+        vals = np.interp(t, seg, ramp[:, 1 + c])
+        if c < 3:
+            pal[1:, c] = np.round(vals)
+        else:
+            alpha[1:] = np.round(vals)
+    return pal, alpha
 
 
-def process_precipitation(date_str: str, hour_str: str) -> tuple[list[str], str]:
-    """Process precipitation layer (always f01). Returns (output_dirs, hash)."""
-    tag = "precipitation"
-    work = os.path.join(WORK_DIR, tag)
-    os.makedirs(work, exist_ok=True)
-
-    grib = os.path.join(work, "apcp.grib2")
-    tif = os.path.join(work, "apcp.tif")
-    rgba = os.path.join(work, "apcp_rgba.tif")
-    output_dir = os.path.join(work, "tiles")
-
-    url = nomads_url(date_str, hour_str, "f01", "APCP", "surface")
-    download(url, grib, "APCP f01")
-    _warp(grib, tif, tag)
-    _color_relief(tif, os.path.join(RAMP_DIR, "precip_ramp.txt"), rgba, tag)
-    _make_tiles(rgba, output_dir, tag)
-
-    result_hash = compute_output_hash([output_dir])
-
-    for f in [grib, tif, rgba]:
-        if os.path.exists(f):
-            os.remove(f)
-
-    return [output_dir], result_hash
+def values_to_index(a: np.ndarray, ramp: np.ndarray) -> np.ndarray:
+    """Float grid -> palette index. Values outside the ramp clamp to its ends
+    (gdaldem's behaviour); NaN -> 0."""
+    nseg = len(ramp) - 1
+    t = np.interp(np.nan_to_num(a, nan=ramp[0, 0]), ramp[:, 0], np.arange(len(ramp)))
+    idx = (1 + np.round(t / nseg * 254)).astype(np.uint8)
+    idx[np.isnan(a)] = 0
+    return idx
 
 
-def process_wind(date_str: str, hour_str: str) -> tuple[list[str], str]:
-    """Process wind mega-packet: speed + direction + u + v. Returns (output_dirs, hash)."""
-    work = os.path.join(WORK_DIR, "wind")
-    os.makedirs(work, exist_ok=True)
+# ─── PNG writer (zlib, no Pillow) ──────────────────────────────
 
-    ugrd_grib = os.path.join(work, "ugrd.grib2")
-    vgrd_grib = os.path.join(work, "vgrd.grib2")
-    ugrd_tif = os.path.join(work, "ugrd.tif")
-    vgrd_tif = os.path.join(work, "vgrd.tif")
-    wspd_tif = os.path.join(work, "wspd.tif")
-    wdir_tif = os.path.join(work, "wdir.tif")
+def _chunk(tag: bytes, data: bytes) -> bytes:
+    return (struct.pack(">I", len(data)) + tag + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
 
-    # Download both components
-    ugrd_url = nomads_url(date_str, hour_str, "f00", "UGRD", "10_m_above_ground")
-    vgrd_url = nomads_url(date_str, hour_str, "f00", "VGRD", "10_m_above_ground")
-    download(ugrd_url, ugrd_grib, "UGRD")
-    download(vgrd_url, vgrd_grib, "VGRD")
 
-    # Warp both
-    _warp(ugrd_grib, ugrd_tif, "UGRD")
-    _warp(vgrd_grib, vgrd_tif, "VGRD")
+def _filtered(img: np.ndarray, bpp: int, ftype: int) -> bytes:
+    """img: H x (W*bpp) uint8. ftype 0 = None, 1 = Sub, 2 = Up (PNG spec 9.2)."""
+    if ftype == 0:
+        f = img
+    elif ftype == 1:
+        f = img.copy()
+        f[:, bpp:] = img[:, bpp:] - img[:, :-bpp]
+    else:
+        f = img.copy()
+        f[1:, :] = img[1:, :] - img[:-1, :]
+    h = img.shape[0]
+    return np.hstack([np.full((h, 1), ftype, np.uint8), f]).tobytes()
 
-    # Compute wind speed
-    run_cmd([
-        "gdal_calc.py",
-        "-A", ugrd_tif, "-B", vgrd_tif,
-        "--calc=sqrt(A**2+B**2)",
-        "--outfile", wspd_tif,
-        "--type=Float32", "--overwrite",
-    ], "wind speed = sqrt(u²+v²)")
 
-    # Compute wind direction
-    run_cmd([
-        "gdal_calc.py",
-        "-A", ugrd_tif, "-B", vgrd_tif,
-        "--calc=(arctan2(-A, -B) * 57.29577951 + 360) % 360",
-        "--outfile", wdir_tif,
-        "--type=Float32", "--overwrite",
-    ], "wind direction = atan2(-u, -v)")
+def _write_png(path: str, img: np.ndarray, bpp: int, color_type: int,
+               extra: bytes = b"", filters=(0, 1, 2)):
+    h, wb = img.shape
+    best = min((zlib.compress(_filtered(img, bpp, ft), 9) for ft in filters), key=len)
+    ihdr = struct.pack(">IIBBBBB", wb // bpp, h, 8, color_type, 0, 0, 0)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + extra
+                 + _chunk(b"IDAT", best) + _chunk(b"IEND", b""))
 
-    output_dirs = []
 
-    # 1. Wind speed tiles
-    wspd_rgba = os.path.join(work, "wspd_rgba.tif")
-    wspd_tiles = os.path.join(work, "tiles_speed")
-    _color_relief(wspd_tif, os.path.join(RAMP_DIR, "wind_ramp.txt"), wspd_rgba, "wind-speed")
-    _make_tiles(wspd_rgba, wspd_tiles, "wind-speed")
-    output_dirs.append(wspd_tiles)
+def write_png_palette(path: str, idx: np.ndarray, pal: np.ndarray, alpha: np.ndarray):
+    extra = _chunk(b"PLTE", pal.tobytes()) + _chunk(b"tRNS", alpha.tobytes())
+    _write_png(path, idx, 1, 3, extra)
 
-    # 2. Wind direction tiles (nearest resampling — no 0/360 interpolation)
-    wdir_rgba = os.path.join(work, "wdir_rgba.tif")
-    wdir_tiles = os.path.join(work, "tiles_direction")
-    _color_relief(wdir_tif, os.path.join(RAMP_DIR, "wind_direction_ramp.txt"), wdir_rgba, "wind-direction")
-    _make_tiles(wdir_rgba, wdir_tiles, "wind-direction", resampling="near")
-    output_dirs.append(wdir_tiles)
 
-    # 3. U component tiles (nearest)
-    ugrd_rgba = os.path.join(work, "ugrd_rgba.tif")
-    u_tiles = os.path.join(work, "tiles_u")
-    _color_relief(ugrd_tif, os.path.join(RAMP_DIR, "wind_u_ramp.txt"), ugrd_rgba, "wind-u")
-    _make_tiles(ugrd_rgba, u_tiles, "wind-u", resampling="near")
-    output_dirs.append(u_tiles)
+def write_png_rgba(path: str, rgba: np.ndarray):
+    h, w, _ = rgba.shape
+    _write_png(path, rgba.reshape(h, w * 4), 4, 6)
 
-    # 4. V component tiles (nearest)
-    vgrd_rgba = os.path.join(work, "vgrd_rgba.tif")
-    v_tiles = os.path.join(work, "tiles_v")
-    _color_relief(vgrd_tif, os.path.join(RAMP_DIR, "wind_v_ramp.txt"), vgrd_rgba, "wind-v")
-    _make_tiles(vgrd_rgba, v_tiles, "wind-v", resampling="near")
-    output_dirs.append(v_tiles)
 
-    result_hash = compute_output_hash(output_dirs)
+def encode_wind(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    span = WIND_MAX - WIND_MIN
+    rgba = np.zeros(u.shape + (4,), np.uint8)
+    valid = ~(np.isnan(u) | np.isnan(v))
+    rgba[..., 0] = np.round(np.clip((np.nan_to_num(u) - WIND_MIN) / span, 0, 1) * 255)
+    rgba[..., 1] = np.round(np.clip((np.nan_to_num(v) - WIND_MIN) / span, 0, 1) * 255)
+    rgba[..., 3] = np.where(valid, 255, 0)
+    rgba[~valid, :3] = 0
+    return rgba
 
-    # Cleanup intermediate
-    for f in [ugrd_grib, vgrd_grib, ugrd_tif, vgrd_tif, wspd_tif, wdir_tif,
-              wspd_rgba, wdir_rgba, ugrd_rgba, vgrd_rgba]:
-        if os.path.exists(f):
-            os.remove(f)
 
-    return output_dirs, result_hash
+# ─── The one render path ───────────────────────────────────────
+
+def render_image(variable: str, hour: int, size: str, *, run: Run,
+                 out_root: str) -> str:
+    """Render one layer-hour at one size into out_root/<key>; return the key."""
+    first, kind = LAYERS[variable]
+    if hour < first or hour > MAX_FORECAST_HOUR:
+        raise ValueError(f"{variable} has no f{hour:02d}")
+    key = image_key(variable, hour, size)
+    path = os.path.join(out_root, key)
+    if variable == "temperature":
+        a = run.grid("TMP", "2_m_above_ground", hour, size)
+    elif variable == "precipitation":
+        a = run.grid("APCP", "surface", hour, size)
+        if hour > 1:
+            # Hourly rate = this hour's run total minus last hour's, floored at 0
+            prev = run.grid("APCP", "surface", hour - 1, size)
+            a = np.maximum(a - prev, 0)
+    if kind == "palette":
+        ramp = load_ramp(RAMP_FILES[variable])
+        pal, alpha = ramp_palette(ramp)
+        write_png_palette(path, values_to_index(a, ramp), pal, alpha)
+    else:
+        u = run.grid("UGRD", "10_m_above_ground", hour, size)
+        v = run.grid("VGRD", "10_m_above_ground", hour, size)
+        write_png_rgba(path, encode_wind(u, v))
+    print(f"  {key}: {os.path.getsize(path) / 1024:.0f} KB")
+    return key
+
+
+def layer_hours(variable: str) -> list[int]:
+    return list(range(LAYERS[variable][0], MAX_FORECAST_HOUR + 1))
+
+
+def file_hash(paths: list[str]) -> str:
+    """SHA-256 over sorted 'name:filehash' pairs (deterministic result hash)."""
+    entries = []
+    for p in sorted(paths):
+        with open(p, "rb") as f:
+            entries.append(f"{os.path.basename(p)}:{hashlib.sha256(f.read()).hexdigest()}")
+    return hashlib.sha256("\n".join(entries).encode()).hexdigest()
 
 
 def _nomads_prs_url(date_str: str, hour_str: str, variable: str, level_mb: int) -> str:
@@ -406,24 +472,22 @@ def process_atmosphere(date_str: str, hour_str: str) -> tuple[list[str], str]:
 
 def process_packet(layer: str, hrrr_date: str, hrrr_hour: str,
                    forecast_hour: str) -> tuple[list[str], str]:
-    """Route to the correct processor based on layer type.
-
-    Returns (output_dirs, result_hash).
+    """Volunteer entry point (coordinator packets). Image layers go through
+    render_image, both sizes; returns ([out_root], result_hash). The files under
+    out_root sit at their R2 keys, so the uploader maps relpath -> presigned URL.
     """
-    # Clean work dir
     if os.path.exists(WORK_DIR):
         shutil.rmtree(WORK_DIR)
     os.makedirs(WORK_DIR, exist_ok=True)
+    out_root = os.path.join(WORK_DIR, "out")
 
-    if layer == "temperature":
-        return process_temperature(hrrr_date, hrrr_hour, "f00")
-    elif layer == "temperature-f01":
-        return process_temperature(hrrr_date, hrrr_hour, "f01")
-    elif layer == "wind":
-        return process_wind(hrrr_date, hrrr_hour)
-    elif layer == "precipitation":
-        return process_precipitation(hrrr_date, hrrr_hour)
-    elif layer == "atmosphere":
+    if layer == "atmosphere":
         return process_atmosphere(hrrr_date, hrrr_hour)
-    else:
+    base = layer.split("-f")[0]
+    if base not in LAYERS:
         raise ValueError(f"Unknown layer: {layer}")
+    hour = int(forecast_hour.lstrip("f"))
+    run = Run(hrrr_date, hrrr_hour)
+    keys = [render_image(base, hour, size, run=run, out_root=out_root)
+            for size in IMG_WIDTHS]
+    return [out_root], file_hash([os.path.join(out_root, k) for k in keys])
