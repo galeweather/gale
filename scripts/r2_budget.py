@@ -48,10 +48,12 @@ BUCKET = "gale-tiles"
 # CHECK: monthly bill read (maintenance SOP); note the 1M allowance is ACCOUNT-wide, other buckets share it.
 LIMIT = 900_000
 
-# ASSUMPTION: one run never exceeds 10,000 Class A (July measured ~5,300 per run with --delete).
-# KPI: the `run_ops` printed by `record`; if any run passes 8,000, raise this or cut the run.
+# ASSUMPTION: one run never exceeds 20,000 Class A. July measured ~5,300 per run; the
+# first run on 2026-11-27 (run 45932575557) measured 17,161 (4,737 one-time .aux.xml
+# deletes + ~4,183 png keys deleted and re-uploaded in the same sync).
+# KPI: the `run_ops` printed by `record`; if any run passes 16,000, raise this or cut the run.
 # CHECK: every run prints its count; reviewed at item C.
-RESERVE = 10_000
+RESERVE = 20_000
 
 MULTIPART_THRESHOLD = 8 * 1024 * 1024  # aws cli default multipart_threshold, 8 MiB
 
