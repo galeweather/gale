@@ -40,7 +40,7 @@ def main():
             if hour not in P.layer_hours(variable):
                 continue
             try:
-                for size in P.IMG_WIDTHS:
+                for size in P.SIZES:
                     P.render_image(variable, hour, size, run=run, out_root=a.out)
                 done[variable].append(hour)
             except Exception as exc:  # one bad hour must not sink the run
@@ -51,7 +51,7 @@ def main():
         print("ERROR: temperature f00 failed. No metadata written.")
         return 1
 
-    sizes = {s: list(P.image_size(s)) for s in P.IMG_WIDTHS}
+    sizes = {v: {s: list(P.image_size(v, s)) for s in P.SIZES} for v in P.LAYERS}
     meta = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "hrrr_run": f"{date_str} {hour_str}Z",
@@ -82,12 +82,15 @@ def main():
             total += 1
     print(f"Rendered {total} images; hours: " +
           ", ".join(f"{v} {len(h)}" for v, h in done.items()))
+    # Largest file per layer and size across all hours (the payload check reads these)
     for v in P.LAYERS:
-        for s in P.IMG_WIDTHS:
-            h0 = P.layer_hours(v)[0]
-            p = os.path.join(a.out, P.image_key(v, h0, s))
-            if os.path.exists(p):
-                print(f"SIZE {v} f{h0:02d} {s} {sizes[s][0]}x{sizes[s][1]}: {os.path.getsize(p) / 1024:.0f} KB")
+        for s in P.SIZES:
+            got = [(os.path.getsize(os.path.join(a.out, P.image_key(v, h, s))), h)
+                   for h in done[v] if os.path.exists(os.path.join(a.out, P.image_key(v, h, s)))]
+            if got:
+                mx, hmax = max(got)
+                print(f"SIZE {v} {s} {sizes[v][s][0]}x{sizes[v][s][1]}: max {mx / 1024:.1f} KB (f{hmax:02d}), "
+                      f"mean {sum(g for g, _ in got) / len(got) / 1024:.1f} KB over {len(got)} hours")
     return 0
 
 

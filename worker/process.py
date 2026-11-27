@@ -45,12 +45,25 @@ MAX_FORECAST_HOUR = 18
 # Image extent in lon/lat (the old pipeline warped to the same box before tiling).
 IMG_LON_MIN, IMG_LAT_MIN, IMG_LON_MAX, IMG_LAT_MAX = -130.0, 20.0, -60.0, 55.0
 
+SIZES = ("lo", "hi")
 # ASSUMPTION: hi = 3600 px wide matches the old z6 tile resolution (360/(64*256) =
-#   0.022 deg/px vs 70/3600 = 0.0194 deg/px), so close zooms look the same.
-#   lo width is set so the overview payload stays under 100 KB per layer-hour.
-# KPI: bytes per image printed by render_all.py; z4/z8 screenshots vs the tiled site.
-# CHECK: KICKOFF item C completion check; re-measure if a ramp or extent changes.
-IMG_WIDTHS = {"lo": 1000, "hi": 3600}
+#   0.022 deg/px vs 70/3600 = 0.0194 deg/px), so close zooms look the same, at full
+#   precision. lo exists only to keep the overview (default zoom) payload under
+#   100 KB per layer-hour (KICKOFF item C). Measured on run 45934950608 (2026-11-27
+#   02Z): lo 1000 px at full precision = temperature 151 KB, wind 460 KB, so lo is
+#   850 px with 128 colour levels (temperature ~83 KB est.) and wind lo is 450 px
+#   with 2-byte-step components (~82 KB est.; the old particle texture was 4 z3
+#   tiles = ~398 px across this extent, so 450 px is still finer).
+# KPI: the SIZE lines render_all.py prints; any lo over 100 KB = re-tune here.
+# CHECK: every run prints them; re-measure if a ramp or the extent changes.
+IMG_WIDTHS = {
+    "temperature": {"lo": 850, "hi": 3600},
+    "precipitation": {"lo": 850, "hi": 3600},
+    "wind": {"lo": 450, "hi": 3600},
+}
+# Colour levels (palette layers) and component byte step (wind) per size
+PALETTE_LEVELS = {"lo": 128, "hi": 255}
+WIND_STEP = {"lo": 2, "hi": 1}
 
 LAYERS = {
     # variable: (first forecast hour, kind)
@@ -77,9 +90,9 @@ def merc_y(lat):
     return R_EARTH * math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
 
 
-def image_size(size: str) -> tuple[int, int]:
-    """(width, height) for a size name; height keeps pixels square in mercator."""
-    w = IMG_WIDTHS[size]
+def image_size(variable: str, size: str) -> tuple[int, int]:
+    """(width, height) of a layer's image; height keeps pixels square in mercator."""
+    w = IMG_WIDTHS[variable][size]
     span_x = merc_x(IMG_LON_MAX) - merc_x(IMG_LON_MIN)
     span_y = merc_y(IMG_LAT_MAX) - merc_y(IMG_LAT_MIN)
     return w, int(round(w * span_y / span_x))
@@ -164,26 +177,25 @@ class Run:
             self._gribs[k] = path
         return self._gribs[k]
 
-    def grid(self, var: str, level: str, hour: int, size: str) -> np.ndarray:
+    def grid(self, var: str, level: str, hour: int, w: int, h: int) -> np.ndarray:
         """Band 1 of the GRIB, warped to the image extent in EPSG:3857, float32,
         NaN = no data. GDAL normalises GRIB units (TMP in deg C, APCP in mm)."""
-        k = (var, level, hour, size)
+        k = (var, level, hour, w)
         if k in self._grids:
             return self._grids[k]
-        w, h = image_size(size)
-        raw = os.path.join(self.work, f"{var}_{hour:02d}_{size}.raw")
+        shrink = w < 3000  # average when shrinking ~3 km cells into coarser pixels
+        raw = os.path.join(self.work, f"{var}_{hour:02d}_{w}.raw")
         run_cmd([
             "gdalwarp", "-overwrite",
             "-t_srs", "EPSG:3857",
             "-te", f"{merc_x(IMG_LON_MIN):.3f}", f"{merc_y(IMG_LAT_MIN):.3f}",
             f"{merc_x(IMG_LON_MAX):.3f}", f"{merc_y(IMG_LAT_MAX):.3f}",
             "-ts", str(w), str(h),
-            # average when shrinking ~3 km cells into ~7 km lo pixels; bilinear at hi
-            "-r", "average" if size == "lo" else "bilinear",
+            "-r", "average" if shrink else "bilinear",
             "-dstnodata", "-9999",
             "-ot", "Float32", "-of", "ENVI",
             self.grib(var, level, hour), raw,
-        ], f"{var} f{hour:02d} {size}: warp to EPSG:3857 {w}x{h}")
+        ], f"{var} f{hour:02d}: warp to EPSG:3857 {w}x{h}")
         # ENVI is band-sequential: band 1 is the first w*h floats (APCP files carry
         # two messages; band 1 is the run-total accumulation, as the old pipeline used).
         a = np.fromfile(raw, dtype=np.float32, count=w * h).reshape(h, w)
@@ -237,12 +249,14 @@ def ramp_palette(ramp: np.ndarray):
     return pal, alpha
 
 
-def values_to_index(a: np.ndarray, ramp: np.ndarray) -> np.ndarray:
+def values_to_index(a: np.ndarray, ramp: np.ndarray, levels: int = 255) -> np.ndarray:
     """Float grid -> palette index. Values outside the ramp clamp to its ends
-    (gdaldem's behaviour); NaN -> 0."""
+    (gdaldem's behaviour); NaN -> 0. levels < 255 uses every (254/(levels-1))th
+    palette entry (128 levels = every 2nd), which compresses ~40% smaller."""
     nseg = len(ramp) - 1
     t = np.interp(np.nan_to_num(a, nan=ramp[0, 0]), ramp[:, 0], np.arange(len(ramp)))
-    idx = (1 + np.round(t / nseg * 254)).astype(np.uint8)
+    k = np.round(t / nseg * (levels - 1))
+    idx = (1 + np.round(k * 254 / (levels - 1))).astype(np.uint8)
     idx[np.isnan(a)] = 0
     return idx
 
@@ -289,12 +303,14 @@ def write_png_rgba(path: str, rgba: np.ndarray):
     _write_png(path, rgba.reshape(h, w * 4), 4, 6)
 
 
-def encode_wind(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+def encode_wind(u: np.ndarray, v: np.ndarray, step: int = 1) -> np.ndarray:
+    """R = u, G = v as byte/255*80-40 m/s, rounded to a multiple of `step` bytes."""
     span = WIND_MAX - WIND_MIN
     rgba = np.zeros(u.shape + (4,), np.uint8)
     valid = ~(np.isnan(u) | np.isnan(v))
-    rgba[..., 0] = np.round(np.clip((np.nan_to_num(u) - WIND_MIN) / span, 0, 1) * 255)
-    rgba[..., 1] = np.round(np.clip((np.nan_to_num(v) - WIND_MIN) / span, 0, 1) * 255)
+    for c, comp in ((0, u), (1, v)):
+        b = np.clip((np.nan_to_num(comp) - WIND_MIN) / span, 0, 1) * 255
+        rgba[..., c] = np.clip(np.round(b / step) * step, 0, 255)
     rgba[..., 3] = np.where(valid, 255, 0)
     rgba[~valid, :3] = 0
     return rgba
@@ -310,22 +326,23 @@ def render_image(variable: str, hour: int, size: str, *, run: Run,
         raise ValueError(f"{variable} has no f{hour:02d}")
     key = image_key(variable, hour, size)
     path = os.path.join(out_root, key)
+    w, h = image_size(variable, size)
     if variable == "temperature":
-        a = run.grid("TMP", "2_m_above_ground", hour, size)
+        a = run.grid("TMP", "2_m_above_ground", hour, w, h)
     elif variable == "precipitation":
-        a = run.grid("APCP", "surface", hour, size)
+        a = run.grid("APCP", "surface", hour, w, h)
         if hour > 1:
             # Hourly rate = this hour's run total minus last hour's, floored at 0
-            prev = run.grid("APCP", "surface", hour - 1, size)
+            prev = run.grid("APCP", "surface", hour - 1, w, h)
             a = np.maximum(a - prev, 0)
     if kind == "palette":
         ramp = load_ramp(RAMP_FILES[variable])
         pal, alpha = ramp_palette(ramp)
-        write_png_palette(path, values_to_index(a, ramp), pal, alpha)
+        write_png_palette(path, values_to_index(a, ramp, PALETTE_LEVELS[size]), pal, alpha)
     else:
-        u = run.grid("UGRD", "10_m_above_ground", hour, size)
-        v = run.grid("VGRD", "10_m_above_ground", hour, size)
-        write_png_rgba(path, encode_wind(u, v))
+        u = run.grid("UGRD", "10_m_above_ground", hour, w, h)
+        v = run.grid("VGRD", "10_m_above_ground", hour, w, h)
+        write_png_rgba(path, encode_wind(u, v, WIND_STEP[size]))
     print(f"  {key}: {os.path.getsize(path) / 1024:.0f} KB")
     return key
 
@@ -489,5 +506,5 @@ def process_packet(layer: str, hrrr_date: str, hrrr_hour: str,
     hour = int(forecast_hour.lstrip("f"))
     run = Run(hrrr_date, hrrr_hour)
     keys = [render_image(base, hour, size, run=run, out_root=out_root)
-            for size in IMG_WIDTHS]
+            for size in SIZES]
     return [out_root], file_hash([os.path.join(out_root, k) for k in keys])
