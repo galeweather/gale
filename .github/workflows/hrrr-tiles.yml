@@ -2,8 +2,20 @@ name: HRRR Weather Tiles
 
 on:
   schedule:
-    - cron: '20 * * * *'  # minute 20 past every hour
+    # Every six hours at :20 (00:20, 06:20, 12:20, 18:20 UTC). Interim cadence while
+    # `aws s3 sync --delete` stands: July 2026 measured ~5,300 Class A per run, so
+    # 4 runs/day x 31 days = ~660K, inside R2's 1M/month free tier (KICKOFF item 0).
+    - cron: '20 */6 * * *'
   workflow_dispatch:       # manual trigger for testing
+
+# One writer at a time: the budget counter is read-modify-write.
+concurrency:
+  group: hrrr-tiles
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write   # keep-alive step re-enables this workflow (60-day inactivity rule)
 
 jobs:
   generate-tiles:
@@ -13,6 +25,19 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: R2 Class A budget guard (fails closed)
+        id: guard
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          : > "$RUNNER_TEMP/r2-sync.log"
+          # exit 0 = go; 3 = paused over budget (sets `paused` in temperature/metadata.json);
+          # 2 = counter unreadable. Non-zero fails the job, so nothing below uploads.
+          python3 scripts/r2_budget.py gate --state "$RUNNER_TEMP/r2-budget-state.json"
 
       - name: Install GDAL + numpy
         run: |
@@ -36,13 +61,17 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_DEFAULT_REGION: auto
         run: |
+          LOG="$RUNNER_TEMP/r2-sync.log"
           for layer in temperature temperature-f01 temperature-f02 temperature-f03 temperature-f04 temperature-f05 temperature-f06 temperature-f07 temperature-f08 temperature-f09 temperature-f10 temperature-f11 temperature-f12 temperature-f13 temperature-f14 temperature-f15 temperature-f16 temperature-f17 temperature-f18 wind wind-f01 wind-f02 wind-f03 wind-f04 wind-f05 wind-f06 wind-f07 wind-f08 wind-f09 wind-f10 wind-f11 wind-f12 wind-f13 wind-f14 wind-f15 wind-f16 wind-f17 wind-f18 precipitation precipitation-f02 precipitation-f03 precipitation-f04 precipitation-f05 precipitation-f06 precipitation-f07 precipitation-f08 precipitation-f09 precipitation-f10 precipitation-f11 precipitation-f12 precipitation-f13 precipitation-f14 precipitation-f15 precipitation-f16 precipitation-f17 precipitation-f18 wind-direction wind-u wind-v; do
             if [ ! -d "scripts/output/${layer}" ]; then
               echo "Skipping ${layer} — no output directory"
               continue
             fi
             echo "Syncing ${layer} tiles..."
+            # Marker for the budget meter: layer + local file count (sizes the list estimate)
+            echo "##SYNC ${layer} $(find "scripts/output/${layer}" -type f | wc -l | tr -d ' ')" | tee -a "$LOG"
 
             # Sync tile PNGs with 1-hour cache
             aws s3 sync "scripts/output/${layer}/" "s3://gale-tiles/${layer}/" \
@@ -51,7 +80,7 @@ jobs:
               --size-only \
               --exclude "metadata.json" \
               --cache-control "public, max-age=3600" \
-              --no-progress
+              --no-progress 2>&1 | tee -a "$LOG"
 
             # Upload metadata.json with 5-minute cache (only base layers have it)
             if [ -f "scripts/output/${layer}/metadata.json" ]; then
@@ -59,7 +88,7 @@ jobs:
                 --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" \
                 --cache-control "public, max-age=300" \
                 --content-type "application/json" \
-                --no-progress
+                --no-progress 2>&1 | tee -a "$LOG"
             fi
           done
 
@@ -70,10 +99,29 @@ jobs:
               --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" \
               --cache-control "public, max-age=3600" \
               --content-type "application/octet-stream" \
-              --no-progress
+              --no-progress 2>&1 | tee -a "$LOG"
             aws s3 cp "scripts/output/atmosphere/metadata.json" "s3://gale-tiles/atmosphere/metadata.json" \
               --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" \
               --cache-control "public, max-age=300" \
               --content-type "application/json" \
-              --no-progress
+              --no-progress 2>&1 | tee -a "$LOG"
           fi
+
+      - name: Record R2 Class A for this run
+        if: always() && steps.guard.outcome == 'success'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          python3 scripts/r2_budget.py record \
+            --state "$RUNNER_TEMP/r2-budget-state.json" \
+            --log "$RUNNER_TEMP/r2-sync.log" \
+            --output-dir scripts/output --summary
+
+      - name: Keep-alive (re-enable this workflow so the 60-day rule cannot disable it)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/hrrr-tiles.yml/enable"
