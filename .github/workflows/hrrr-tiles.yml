@@ -2,9 +2,10 @@ name: HRRR Weather Tiles
 
 on:
   schedule:
-    # Every six hours at :20 (00:20, 06:20, 12:20, 18:20 UTC) until item C's image
-    # upload is measured on a real run; then hourly (KICKOFF item C step 3).
-    - cron: '20 */6 * * *'
+    # Hourly at :20 (HRRR f18 is up by then). Item C measured 116 Class A per run
+    # (runs 45934950608, 45938286108: 115 puts, 0 deletes, 0 lists), so 24 x 31 runs
+    # = ~86K/month against R2's 1M free; the budget guard still pauses at 900K.
+    - cron: '20 * * * *'
   workflow_dispatch:       # manual trigger for testing
 
 # One writer at a time: the budget counter is read-modify-write.
