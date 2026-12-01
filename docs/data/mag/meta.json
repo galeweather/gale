@@ -1,0 +1,37 @@
+{
+ "model": "WMM2025",
+ "source": "NOAA World Magnetic Model WMM2025 (public domain), ncei.noaa.gov/products/world-magnetic-model",
+ "source_2015": "NOAA World Magnetic Model WMM2015, total intensity at 2015.0",
+ "valid_from": 2025.0,
+ "valid_until": 2030.0,
+ "altitude_km": 0.0,
+ "lon_west": -180.0,
+ "lon_east": 180.0,
+ "lat_north": 84.0,
+ "lat_south": -80.0,
+ "width": 721,
+ "height": 618,
+ "node_spacing_deg": 0.5,
+ "layout": "nodes: column i at lon_west + i*spacing; row j evenly spaced in Web Mercator y from lat_north to lat_south",
+ "encoding": "zigzag second difference along each row: u=R*65536+G*256+B; d2=u/2 (even) or -(u+1)/2 (odd); value_nT = scale * cumsum(cumsum(d2))",
+ "scale": 0.1,
+ "units": "nT",
+ "files": {
+  "x2025": "x2025.png",
+  "y2025": "y2025.png",
+  "z2025": "z2025.png",
+  "x2030": "x2030.png",
+  "y2030": "y2030.png",
+  "z2030": "z2030.png",
+  "f2015": "f2015.png"
+ },
+ "uncertainty": {
+  "f_nT": 138.0,
+  "h_nT": 133.0,
+  "d_base_deg": 0.26,
+  "d_h_nT": 5417.0
+ },
+ "bilinear_worst_nT": 1.69,
+ "baked": "2026-12-01",
+ "computed_with": "pygeomag 1.1.0"
+}

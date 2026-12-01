@@ -52,6 +52,7 @@ All free, no API keys required:
 | Nominatim | Place search |
 | OpenFreeMap | Basemap, place names (OpenStreetMap data) |
 | AWS Terrain Tiles | Elevation for 3D |
+| NOAA World Magnetic Model WMM2025 (public domain) | Magnetic field test mode (`?lab=1` only): baked once by `scripts/magnetic_grid.py` into `docs/data/mag/`. Model values, not for navigation |
 
 ## License
 

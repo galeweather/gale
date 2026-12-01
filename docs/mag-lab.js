@@ -1,0 +1,445 @@
+// Magnetic mode (lab): Earth's main magnetic field from the NOAA World Magnetic Model.
+// Loaded only with ?lab=1 (see the loader at the end of index.html). Without the flag this
+// file is never requested and the page is unchanged.
+//
+// Data: docs/data/mag/*.png + meta.json, baked offline by scripts/magnetic_grid.py from
+// NOAA WMM2025 (public domain). No network call at run time beyond those static files.
+//
+// What it draws: field strength (stretch-to-view shading), change per year (shading), and
+// declination lines; a map click opens a card with the numbers for that point.
+// Magnetic values here are physics only and are not for navigation.
+(function () {
+  'use strict';
+
+  const map = window.__galeMap;
+  if (!map || !window.ScalarGrid) return;
+  const SG = window.ScalarGrid;
+  const BASE = 'data/mag/';
+  const params = new URLSearchParams(location.search);
+  const D2R = Math.PI / 180;
+
+  // ─── Date: decimal year (test hook ?magdate=2030.2 for the expired state) ───
+  function decimalYear(d) {
+    const y = d.getUTCFullYear(), a = Date.UTC(y, 0, 1), b = Date.UTC(y + 1, 0, 1);
+    return y + (d.getTime() - a) / (b - a);
+  }
+  const hook = parseFloat(params.get('magdate'));
+  const T = isFinite(hook) ? hook : decimalYear(new Date());
+  function dateLabel(t) {
+    const y = Math.floor(t), a = Date.UTC(y, 0, 1), b = Date.UTC(y + 1, 0, 1);
+    return new Date(a + (t - y) * (b - a)).toLocaleDateString('en-US', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+  }
+
+  // ─── State ───
+  let meta = null, G = null;          // meta.json and decoded component grids
+  let F = null, FDOT = null;          // derived grids for date T
+  let gridF = null, gridChange = null;
+  let loadState = 'idle';             // idle | loading | ok | failed
+  let mode = 'weather';
+  let shade = 'strength';             // strength | change
+  let linesOn = true;
+  let savedWeather = null;
+  let marker = null, cardLngLat = null;
+  window.__galeLabMode = 'weather';
+
+  // ─── UI: mode switch at the top of the layer panel ───
+  const sidebar = document.querySelector('.sidebar');
+  const css = document.createElement('style');
+  css.textContent = `
+  .lab-modes { width: 0; min-width: 100%; box-sizing: border-box; display: flex; gap: 2px; padding: 2px; margin-bottom: 4px; background: rgba(255,255,255,0.04); border-radius: var(--radius-sm); }
+  .lab-modes button { flex: 1; min-width: 0; padding: 6px 8px; border: none; border-radius: 6px; background: transparent; color: var(--text-secondary); font: 500 11px var(--font); cursor: pointer; white-space: nowrap; }
+  .lab-modes button[aria-checked="true"] { background: var(--accent-dim); color: var(--accent); }
+  .lab-modes button.failed { color: var(--warning); white-space: normal; }
+  .mag-ctl { display: none; }
+  body.lab-mag .mag-ctl { display: flex; }
+  body.lab-mag .sidebar > .layer-btn:not(.mag-ctl), body.lab-mag #legend, body.lab-mag .freshness,
+  body.lab-mag .timeline-bar, body.lab-mag .forecast-drawer { display: none !important; }
+  .mag-legend { position: fixed; left: 16px; bottom: 24px; z-index: 100; display: none; width: 260px; padding: 8px 12px;
+    background: var(--bg-panel); backdrop-filter: blur(16px); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+    font: 10px var(--font); color: var(--text-secondary); }
+  body.lab-mag .mag-legend { display: block; }
+  .mag-legend .t { font-size: 11px; font-weight: 600; color: var(--text-primary); margin-bottom: 4px; }
+  .mag-legend .here { font-size: 11px; color: var(--text-secondary); margin: 0 0 5px; }
+  .mag-legend .here b { color: var(--text-primary); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .mag-legend .g { height: 8px; border-radius: 2px; }
+  body.lab-mag .maplibregl-ctrl-bottom-left { bottom: 200px; }
+  .mag-legend .ends { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 10px; color: var(--text-primary); margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .mag-legend .span { margin-top: 3px; font-family: var(--mono); font-size: 10px; }
+  .mag-legend .sw { display: flex; gap: 2px; margin-top: 6px; }
+  .mag-legend .sw button { flex: 1; padding: 4px 6px; border: 1px solid var(--border-subtle); border-radius: 6px; background: transparent; color: var(--text-secondary); font: 500 10px var(--font); cursor: pointer; min-height: 24px; }
+  .mag-legend .sw button[aria-pressed="true"] { background: var(--accent-dim); color: var(--accent); border-color: var(--border-active); }
+  .mag-legend .src { margin-top: 6px; font-size: 9px; color: var(--text-muted); line-height: 1.35; }
+  .mag-legend .msg { color: var(--warning); font-size: 11px; }
+  .mag-card { position: fixed; top: 80px; left: 16px; z-index: 120; width: 280px; padding: 12px 14px; display: none;
+    background: var(--bg-panel); backdrop-filter: blur(20px); border: 1px solid var(--border-subtle); border-radius: var(--radius);
+    box-shadow: var(--shadow-md); font: 11px var(--font); color: var(--text-secondary); }
+  .mag-card.open { display: block; }
+  .mag-card .x { position: absolute; top: 6px; right: 6px; width: 28px; height: 28px; border: none; background: transparent; color: var(--text-secondary); font-size: 18px; cursor: pointer; }
+  .mag-card .h { font-size: 15px; font-weight: 600; color: var(--text-primary); padding-right: 24px; }
+  .mag-card .p { font-family: var(--mono); font-size: 10px; color: var(--text-muted); margin: 2px 0 8px; }
+  .mag-card .r { display: flex; justify-content: space-between; gap: 8px; padding: 3px 0; border-top: 1px solid var(--border-subtle); }
+  .mag-card .r b { font-weight: 500; color: var(--text-primary); font-family: var(--mono); font-size: 11px; text-align: right; font-variant-numeric: tabular-nums; }
+  .mag-card .note { font-size: 10px; color: var(--text-muted); margin: -1px 0 3px; }
+  .mag-card .src { margin-top: 8px; font-size: 9px; color: var(--text-muted); line-height: 1.35; }
+  .mag-card .msg { color: var(--warning); font-size: 12px; margin: 6px 0; }
+  @media (max-width: 640px) {
+    .mag-legend { left: 10px; right: 10px; width: auto; bottom: 16px; }
+    .mag-card { top: auto; bottom: 16px; left: 10px; right: 10px; width: auto; z-index: 130; }
+    body.lab-mag .maplibregl-ctrl-bottom-left { bottom: 215px; }
+    body.lab-mag .maplibregl-ctrl-bottom-right { bottom: 215px !important; }
+  }`;
+  document.head.appendChild(css);
+
+  const modes = document.createElement('div');
+  modes.className = 'lab-modes';
+  modes.setAttribute('role', 'radiogroup');
+  modes.setAttribute('aria-label', 'Map mode');
+  modes.innerHTML = '<button role="radio" aria-checked="true" data-mode="weather">Weather</button>' +
+    '<button role="radio" aria-checked="false" data-mode="magnetic" id="magModeBtn">Magnetic</button>';
+  sidebar.insertBefore(modes, sidebar.firstChild);
+  const magBtn = modes.querySelector('#magModeBtn');
+
+  function ctlButton(key, label, title) {
+    const b = document.createElement('button');
+    b.className = 'layer-btn mag-ctl';
+    b.dataset.mag = key;
+    b.title = title;
+    b.setAttribute('aria-pressed', 'false');
+    b.innerHTML = `<span>${label}</span>`;
+    return b;
+  }
+  const btnStrength = ctlButton('strength', 'Field strength', 'Total field strength (model)');
+  const btnChange = ctlButton('change', 'Change per year', 'How fast the field is changing (model)');
+  const btnLines = ctlButton('lines', 'Declination lines', 'Compass declination lines (model)');
+  // right under the mode switch, in order
+  modes.after(btnStrength); btnStrength.after(btnChange); btnChange.after(btnLines);
+
+  const legend = document.createElement('div');
+  legend.className = 'mag-legend';
+  legend.id = 'magLegend';
+  legend.setAttribute('aria-live', 'polite');
+  document.body.appendChild(legend);
+
+  const card = document.createElement('div');
+  card.className = 'mag-card';
+  card.id = 'magCard';
+  card.setAttribute('role', 'dialog');
+  card.setAttribute('aria-label', 'Magnetic field at this point');
+  card.setAttribute('aria-live', 'polite');
+  document.body.appendChild(card);
+
+  // One line in the help panel (plan decision 8).
+  const helpCard = document.querySelector('#helpOverlay .help-card');
+  if (helpCard) {
+    const sec = document.createElement('div');
+    sec.className = 'help-section';
+    sec.innerHTML = '<div class="help-section-title">Magnetic mode (test)</div>' +
+      '<div class="help-row"><span class="help-desc">Magnetic values come from the NOAA World Magnetic Model and are not for navigation.</span></div>';
+    helpCard.appendChild(sec);
+  }
+
+  // ─── Load and derive ───
+  async function load() {
+    if (loadState === 'ok') return true;
+    if (loadState === 'loading') return false;
+    loadState = 'loading';
+    magBtn.textContent = 'Loading…';
+    // One deadline for the whole load (about 1 MB): a hung socket ends in the failure state,
+    // never a button stuck on "Loading".
+    const ctl = new AbortController();
+    let timer = null;
+    const deadline = new Promise((_, no) => { timer = setTimeout(() => { ctl.abort(); no(new Error('timed out')); }, 20000); });
+    try {
+      const work = (async () => {
+        const r = await fetch(BASE + 'meta.json', { cache: 'no-cache', signal: ctl.signal });
+        if (!r.ok) throw new Error('meta ' + r.status);
+        const m = await r.json();
+        const names = ['x2025', 'y2025', 'z2025', 'x2030', 'y2030', 'z2030', 'f2015'];
+        return [m, names, await Promise.all(names.map(n => SG.decodeValuePng(BASE + m.files[n], m)))];
+      })();
+      const [m, names, arrs] = await Promise.race([work, deadline]);
+      clearTimeout(timer);
+      meta = m;
+      G = {};
+      names.forEach((n, i) => { G[n] = arrs[i]; });
+      derive();
+      loadState = 'ok';
+      magBtn.textContent = 'Magnetic';
+      magBtn.classList.remove('failed');
+      return true;
+    } catch (e) {
+      clearTimeout(timer);
+      meta = null;
+      console.warn('Magnetic data did not load:', e && e.message);
+      loadState = 'failed';
+      magBtn.textContent = 'Magnetic data did not load';
+      magBtn.classList.add('failed');
+      return false;
+    }
+  }
+
+  function expired() { return !meta || T >= meta.valid_until || T < meta.valid_from; }
+
+  function derive() {
+    const n = G.x2025.length, f = (T - 2025) / 5;
+    F = new Float32Array(n); FDOT = new Float32Array(n);
+    for (let k = 0; k < n; k++) {
+      const xd = (G.x2030[k] - G.x2025[k]) / 5, yd = (G.y2030[k] - G.y2025[k]) / 5, zd = (G.z2030[k] - G.z2025[k]) / 5;
+      const x = G.x2025[k] + xd * 5 * f, y = G.y2025[k] + yd * 5 * f, z = G.z2025[k] + zd * 5 * f;
+      const ff = Math.sqrt(x * x + y * y + z * z);
+      F[k] = ff; FDOT[k] = (x * xd + y * yd + z * zd) / ff;
+    }
+    const grid = { width: meta.width, height: meta.height, lon_west: meta.lon_west, lon_east: meta.lon_east, lat_north: meta.lat_north, lat_south: meta.lat_south };
+    const range = a => { let lo = Infinity, hi = -Infinity; for (const v of a) { if (v < lo) lo = v; if (v > hi) hi = v; } return [lo, hi]; };
+    gridF = new SG(map, { id: 'magf', grid, values: F, ramp: 'sequential', opacity: 0.72, beforeId: 'state-borders', fixedRange: range(F), onRange: drawLegend });
+    gridChange = new SG(map, { id: 'magdf', grid, values: FDOT, ramp: 'diverging', opacity: 0.72, beforeId: 'state-borders', fixedRange: range(FDOT), onRange: drawLegend });
+  }
+
+  // Numbers for one point, straight from the component grids (exact in time, bilinear in space).
+  function pointValues(lng, lat) {
+    if (!G) return null;
+    const v = {};
+    for (const k in G) { v[k] = gridF.valueAt(lng, lat, G[k]); if (v[k] === null) return null; }
+    const f = (T - 2025) / 5;
+    const xd = (v.x2030 - v.x2025) / 5, yd = (v.y2030 - v.y2025) / 5, zd = (v.z2030 - v.z2025) / 5;
+    const x = v.x2025 + xd * 5 * f, y = v.y2025 + yd * 5 * f, z = v.z2025 + zd * 5 * f;
+    const h = Math.hypot(x, y), F_ = Math.hypot(x, y, z);
+    const fdot = (x * xd + y * yd + z * zd) / F_;
+    const u = meta.uncertainty;
+    return {
+      date: T, x, y, z, h, f: F_,
+      d: Math.atan2(y, x) / D2R,
+      i: Math.atan2(z, h) / D2R,
+      fdot, fdotPct: fdot / F_ * 100,
+      f2015: v.f2015, since2015: F_ - v.f2015, since2015Pct: (F_ - v.f2015) / v.f2015 * 100,
+      uncF: u.f_nT, uncD: Math.sqrt(u.d_base_deg ** 2 + (u.d_h_nT / h) ** 2)
+    };
+  }
+
+  // ─── Formatting ───
+  const fmtInt = n => Math.round(n).toLocaleString('en-US').replace('-', '−');
+  const sign = n => (n < 0 ? '−' : '+');
+  function uT(nT, span) {
+    const s = Math.abs(span) / 1000;
+    const dp = s >= 5 ? 1 : s >= 0.5 ? 2 : 3;
+    return (nT / 1000).toFixed(dp);
+  }
+  const decl = d => `${Math.abs(d).toFixed(1)}° ${d < 0 ? 'W' : 'E'}`;
+  const where = (lng, lat) => `${Math.abs(lat).toFixed(3)}° ${lat < 0 ? 'S' : 'N'}, ${Math.abs(lng).toFixed(3)}° ${lng < 0 ? 'W' : 'E'}`;
+  const SRC = () => `NOAA World Magnetic Model ${meta ? meta.model : 'WMM2025'} (model), at sea level, for ${dateLabel(T)}. Main field only. Not for navigation.`;
+
+  // ─── Legend ───
+  function drawLegend(info) {
+    if (mode !== 'magnetic') return;
+    if (expired()) {
+      legend.innerHTML = `<div class="t">Magnetic field (model)</div><div class="msg">Model expired ${meta ? meta.valid_until : 2030}, values not shown</div><div class="src">${SRC()}</div>`;
+      return;
+    }
+    const g = shade === 'strength' ? gridF : gridChange;
+    if (!info) { g.recolour(false); return; }
+    const isF = shade === 'strength';
+    const title = isF ? 'Field strength (model)' : 'Change per year (model)';
+    let ends, span;
+    if (isF) {
+      const s = info.viewHi - info.viewLo;
+      ends = [`${uT(info.lo, info.hi - info.lo)} µT`, `${uT(info.hi, info.hi - info.lo)} µT`];
+      span = `In view: ${uT(info.viewLo, s)} to ${uT(info.viewHi, s)} µT, span ${uT(s, s)} µT, ${(s / ((info.viewLo + info.viewHi) / 2) * 100).toFixed(2)}%`;
+    } else {
+      const dp = Math.abs(info.viewHi - info.viewLo) < 5 ? 1 : 0;
+      const nt = v => (v < 0 ? '−' : '') + Math.abs(v).toFixed(dp);
+      ends = [`${nt(info.lo)} nT`, `${nt(info.hi)} nT`];
+      span = `In view: ${nt(info.viewLo)} to ${nt(info.viewHi)} nT a year (blue falling, red rising)`;
+    }
+    // The first thing a reader wants: the number at the middle of the screen, and its direction.
+    const c = map.getCenter(), pc = pointValues(c.lng, c.lat);
+    const here = pc ? `<div class="here">Map centre: <b>${(pc.f / 1000).toFixed(2)} µT</b>, ${pc.fdot < 0 ? 'falling' : 'rising'} <b>${fmtInt(Math.abs(pc.fdot))} nT a year</b></div>` : '';
+    legend.innerHTML =
+      `<div class="t">${title}</div>` + here +
+      `<div class="g" style="background:${SG.gradient(info.ramp)}"></div>` +
+      `<div class="ends"><span>${ends[0]}</span><span>${ends[1]}</span></div>` +
+      `<div class="span">${span}</div>` +
+      `<div class="sw" role="group" aria-label="Colour range"><button data-s="1" aria-pressed="${info.stretch}">Stretch to view</button><button data-s="0" aria-pressed="${!info.stretch}">Whole range</button></div>` +
+      `<div class="src">${SRC()}</div>`;
+    legend.querySelectorAll('.sw button').forEach(b => b.addEventListener('click', () => {
+      const on = b.dataset.s === '1';
+      gridF.stretch = on; gridChange.stretch = on;
+      (shade === 'strength' ? gridF : gridChange).recolour(true);
+    }));
+  }
+
+  // ─── Declination lines: marching squares over the view ───
+  const LINE_SRC = 'mag-decl';
+  function ensureLineLayers() {
+    if (map.getSource(LINE_SRC)) return;
+    map.addSource(LINE_SRC, { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+    const before = map.getLayer('place-state') ? 'place-state' : undefined;
+    map.addLayer({ id: 'mag-decl-line', type: 'line', source: LINE_SRC, filter: ['==', ['geometry-type'], 'LineString'],
+      paint: { 'line-color': ['case', ['get', 'zero'], 'rgba(255,255,255,0.95)', 'rgba(255,255,255,0.6)'],
+               'line-width': ['case', ['get', 'zero'], 2.4, 1] } }, before);
+    map.addLayer({ id: 'mag-decl-label', type: 'symbol', source: LINE_SRC, filter: ['==', ['geometry-type'], 'Point'],
+      layout: { 'text-field': ['get', 'label'], 'text-font': ['Noto Sans Regular'], 'text-size': 11, 'text-allow-overlap': false },
+      paint: { 'text-color': '#ffffff', 'text-halo-color': 'rgba(0,0,0,0.85)', 'text-halo-width': 1.5 } }, before);
+  }
+  function setLinesVisible(on) {
+    ['mag-decl-line', 'mag-decl-label'].forEach(id => { if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', on ? 'visible' : 'none'); });
+  }
+  function drawLines() {
+    if (mode !== 'magnetic' || !linesOn || expired() || loadState !== 'ok') { setLinesVisible(false); return; }
+    ensureLineLayers();
+    const b = map.getBounds();
+    const w = b.getWest(), e = b.getEast(), s = Math.max(b.getSouth(), meta.lat_south), n = Math.min(b.getNorth(), meta.lat_north);
+    const NX = 96, NY = 72, yn = SG.mercY(n), ys = SG.mercY(s);
+    const lng = [], lat = [], D = new Float32Array((NX + 1) * (NY + 1));
+    for (let i = 0; i <= NX; i++) lng.push(w + (e - w) * i / NX);
+    for (let j = 0; j <= NY; j++) lat.push(Math.atan(Math.sinh(yn + (ys - yn) * j / NY)) / D2R);
+    let dmin = Infinity, dmax = -Infinity;
+    for (let j = 0; j <= NY; j++) for (let i = 0; i <= NX; i++) {
+      const p = pointValues(lng[i], lat[j]);
+      const v = p ? p.d : NaN;
+      D[j * (NX + 1) + i] = v;
+      if (p) { if (v < dmin) dmin = v; if (v > dmax) dmax = v; }
+    }
+    const minStep = map.getZoom() >= 6 ? 0.5 : 1;
+    const ladder = [0.5, 1, 2, 5, 10, 20].filter(st => st >= minStep);
+    const step = ladder.find(st => (dmax - dmin) / st <= 24) || 20;
+    const feats = [];
+    const labelRow = 0.3;   // labels sit on a row 30% down the view, like a scale
+    for (let L = Math.ceil(dmin / step) * step; L <= dmax; L += step) {
+      if (Math.abs(L) > 179) continue;
+      let best = null, bestDist = Infinity;
+      for (let j = 0; j < NY; j++) for (let i = 0; i < NX; i++) {
+        const k = j * (NX + 1) + i;
+        const c = [D[k], D[k + 1], D[k + NX + 2], D[k + NX + 1]];   // tl, tr, br, bl
+        if (c.some(v => !isFinite(v))) continue;
+        if (Math.max(...c) - Math.min(...c) > 90) continue;           // across the +-180 seam
+        const pts = [];
+        const edge = (a, bb, p0, p1) => {
+          if ((c[a] < L) !== (c[bb] < L)) {
+            const t = (L - c[a]) / (c[bb] - c[a]);
+            pts.push([p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t]);
+          }
+        };
+        const TL = [lng[i], lat[j]], TR = [lng[i + 1], lat[j]], BR = [lng[i + 1], lat[j + 1]], BL = [lng[i], lat[j + 1]];
+        edge(0, 1, TL, TR); edge(1, 2, TR, BR); edge(2, 3, BR, BL); edge(3, 0, BL, TL);
+        for (let q = 0; q + 1 < pts.length; q += 2) {
+          feats.push({ type: 'Feature', properties: { zero: L === 0 }, geometry: { type: 'LineString', coordinates: [pts[q], pts[q + 1]] } });
+          const dist = Math.abs(j / NY - labelRow);
+          if (dist < bestDist) { bestDist = dist; best = [(pts[q][0] + pts[q + 1][0]) / 2, (pts[q][1] + pts[q + 1][1]) / 2]; }
+        }
+      }
+      if (best) {
+        const lab = L === 0 ? '0°' : `${Math.abs(L)}° ${L < 0 ? 'W' : 'E'}`;
+        feats.push({ type: 'Feature', properties: { label: lab }, geometry: { type: 'Point', coordinates: best } });
+      }
+    }
+    map.getSource(LINE_SRC).setData({ type: 'FeatureCollection', features: feats });
+    setLinesVisible(true);
+  }
+  let lineTimer = null;
+  map.on('moveend', () => { clearTimeout(lineTimer); lineTimer = setTimeout(() => { try { drawLines(); } catch (e) { console.warn('declination lines', e); } }, 200); });
+
+  // ─── Shading ───
+  function applyShade() {
+    if (!gridF) return;
+    const on = mode === 'magnetic' && !expired();
+    if (on && shade === 'strength') { gridChange.hide(); gridF.show(); }
+    else if (on && shade === 'change') { gridF.hide(); gridChange.show(); }
+    else { gridF.hide(); gridChange.hide(); }
+    btnStrength.classList.toggle('active', shade === 'strength');
+    btnStrength.setAttribute('aria-pressed', String(shade === 'strength'));
+    btnChange.classList.toggle('active', shade === 'change');
+    btnChange.setAttribute('aria-pressed', String(shade === 'change'));
+    btnLines.classList.toggle('active', linesOn);
+    btnLines.setAttribute('aria-pressed', String(linesOn));
+    if (mode === 'magnetic' && expired()) drawLegend();
+  }
+  btnStrength.addEventListener('click', () => { shade = 'strength'; applyShade(); });
+  btnChange.addEventListener('click', () => { shade = 'change'; applyShade(); });
+  btnLines.addEventListener('click', () => { linesOn = !linesOn; applyShade(); drawLines(); });
+
+  // ─── Mode switch: each mode keeps its own layer state ───
+  async function setMode(next) {
+    if (next === mode) return;
+    if (next === 'magnetic') {
+      const ok = await load();
+      if (!ok) return;
+      // Turn weather shading off through its own buttons, remember what was on.
+      savedWeather = [...document.querySelectorAll('.sidebar .layer-btn.active:not(.mag-ctl)')];
+      savedWeather.forEach(b => b.click());
+      const dr = document.getElementById('forecastDrawer');
+      if (dr) { dr.classList.remove('open'); dr.setAttribute('aria-hidden', 'true'); }
+      mode = 'magnetic';
+      document.body.classList.add('lab-mag');
+    } else {
+      mode = 'weather';
+      document.body.classList.remove('lab-mag');
+      closeCard();
+      if (savedWeather) savedWeather.forEach(b => { if (!b.classList.contains('active')) b.click(); });
+      savedWeather = null;
+    }
+    window.__galeLabMode = mode;
+    modes.querySelectorAll('button').forEach(b => b.setAttribute('aria-checked', String(b.dataset.mode === mode)));
+    applyShade();
+    drawLines();
+    if (mode === 'magnetic' && !expired()) drawLegend();
+  }
+  modes.querySelectorAll('button').forEach(b => b.addEventListener('click', () => setMode(b.dataset.mode)));
+
+  // Weather layer shortcuts (R, T, W, P, S, E, J, A) would repaint weather under the magnetic
+  // shading; in Magnetic mode they are held back. Escape still closes the card.
+  window.addEventListener('keydown', (e) => {
+    if (mode !== 'magnetic' || e.target.tagName === 'INPUT') return;
+    if (e.key === 'Escape') { closeCard(); return; }
+    if (/^[rtwpseja]$/i.test(e.key)) e.stopPropagation();
+  }, true);
+
+  // ─── Card ───
+  function closeCard() {
+    card.classList.remove('open');
+    cardLngLat = null;
+    if (marker) { marker.remove(); marker = null; }
+  }
+  function openCard(lng, lat) {
+    cardLngLat = [lng, lat];
+    if (!marker) {
+      const el = document.createElement('div');
+      el.style.cssText = 'width:14px;height:14px;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 2px rgba(0,0,0,0.6)';
+      marker = new maplibregl.Marker({ element: el }).setLngLat([lng, lat]).addTo(map);
+    } else marker.setLngLat([lng, lat]);
+    if (expired()) {
+      card.innerHTML = `<button class="x" aria-label="Close">×</button><div class="h">Magnetic field</div><div class="p">${where(lng, lat)}</div>` +
+        `<div class="msg">Model expired ${meta ? meta.valid_until : 2030}, values not shown</div><div class="src">${SRC()}</div>`;
+    } else {
+      const p = pointValues(lng, lat);
+      if (!p) {
+        card.innerHTML = `<button class="x" aria-label="Close">×</button><div class="h">No value here</div><div class="p">${where(lng, lat)}</div><div class="src">The grid covers 80° S to 84° N.</div>`;
+      } else {
+        const trend = p.fdot < 0 ? 'falling' : 'rising';
+        card.innerHTML =
+          `<button class="x" aria-label="Close">×</button>` +
+          `<div class="h">${(p.f / 1000).toFixed(2)} µT, ${trend} ${fmtInt(Math.abs(p.fdot))} nT a year</div>` +
+          `<div class="p">${where(lng, lat)}</div>` +
+          `<div class="r"><span>Field strength</span><b>${(p.f / 1000).toFixed(2)} µT ± ${(p.uncF / 1000).toFixed(2)}</b></div>` +
+          `<div class="r"><span>Change per year</span><b>${sign(p.fdot)}${fmtInt(Math.abs(p.fdot))} nT (${sign(p.fdotPct)}${Math.abs(p.fdotPct).toFixed(2)}%)</b></div>` +
+          `<div class="r"><span>Since 2015</span><b>${sign(p.since2015)}${fmtInt(Math.abs(p.since2015))} nT (${sign(p.since2015Pct)}${Math.abs(p.since2015Pct).toFixed(2)}%)</b></div>` +
+          `<div class="r"><span>Declination</span><b>${decl(p.d)} ± ${p.uncD.toFixed(1)}°</b></div>` +
+          `<div class="note">A compass here points ${Math.abs(p.d).toFixed(1)}° ${p.d < 0 ? 'west' : 'east'} of true north.</div>` +
+          `<div class="src">${SRC()} ± is the model's stated uncertainty. 2015 value from WMM2015.</div>`;
+      }
+    }
+    card.querySelector('.x').addEventListener('click', closeCard);
+    card.classList.add('open');
+  }
+  map.on('click', (e) => {
+    if (mode !== 'magnetic') return;
+    openCard(e.lngLat.lng, e.lngLat.lat);
+  });
+
+  // Hooks for headless acceptance checks.
+  window.__galeMag = {
+    setMode, openCard, closeCard, pointValues,
+    setShade: s => { shade = s; applyShade(); },
+    setStretch: on => { if (!gridF) return false; gridF.stretch = on; gridChange.stretch = on; (shade === 'strength' ? gridF : gridChange).recolour(true); return true; },
+    state: () => ({ mode, shade, linesOn, loadState, date: T, expired: expired(), lo: gridF && gridF.lo, hi: gridF && gridF.hi })
+  };
+})();

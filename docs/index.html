@@ -5201,6 +5201,9 @@
     sidebar.classList.remove('open');
     layersToggle.classList.remove('active');
 
+    // Lab modes (?lab=1, mag-lab.js) open their own card; no NWS call.
+    if (window.__galeLabMode && window.__galeLabMode !== 'weather') return;
+
     const { lng, lat } = e.lngLat;
 
     // Cross-section mode intercepts clicks
@@ -6220,6 +6223,16 @@
 
 })();
 
+</script>
+<script>
+// Lab features load only with ?lab=1; the public page never requests these files.
+if (new URLSearchParams(location.search).get('lab') === '1') {
+  ['scalar-grid.js', 'mag-lab.js'].reduce((p, src) => p.then(() => new Promise((ok, no) => {
+    const s = document.createElement('script');
+    s.src = src; s.onload = ok; s.onerror = () => no(new Error(src));
+    document.body.appendChild(s);
+  })), Promise.resolve()).catch(e => console.warn('lab script did not load:', e.message));
+}
 </script>
 </body>
 </html>
