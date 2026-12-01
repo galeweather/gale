@@ -1,0 +1,141 @@
+{
+ "station_month": {
+  "BOU": "2026-06",
+  "BSL": "2026-06",
+  "FRD": "2026-06",
+  "FRN": "2026-06",
+  "NEW": "2026-11",
+  "TUC": "2026-06"
+ },
+ "quiet_days": [
+  "2026-06-07",
+  "2026-06-10",
+  "2026-06-19",
+  "2026-06-23",
+  "2026-06-24",
+  "2026-11-22",
+  "2026-11-24",
+  "2026-11-25",
+  "2026-11-26",
+  "2026-11-27"
+ ],
+ "night_utc_hours": [
+  6,
+  7,
+  8,
+  9,
+  10,
+  11
+ ],
+ "stations": [
+  {
+   "id": "BOU",
+   "lat": 40.137,
+   "lon": -105.237,
+   "elev_m": 1682.0,
+   "hours": 30,
+   "measured_nT": 51058.6,
+   "spread_nT": 8.8,
+   "date": 2026.4575,
+   "main_nT": 51181.1,
+   "crust_nT": -83.1,
+   "wmmhr_nT": 51132.6,
+   "err_main": 122.5,
+   "err_sum": 39.4,
+   "err_wmmhr": 74.0
+  },
+  {
+   "id": "BSL",
+   "lat": 30.35,
+   "lon": -89.635,
+   "elev_m": 8.0,
+   "hours": 30,
+   "measured_nT": 46385.2,
+   "spread_nT": 13.0,
+   "date": 2026.4575,
+   "main_nT": 46369.3,
+   "crust_nT": -4.0,
+   "wmmhr_nT": 46335.4,
+   "err_main": -15.8,
+   "err_sum": -19.8,
+   "err_wmmhr": -49.7
+  },
+  {
+   "id": "FRD",
+   "lat": 38.205,
+   "lon": -77.373,
+   "elev_m": 69.0,
+   "hours": 30,
+   "measured_nT": 50083.6,
+   "spread_nT": 12.2,
+   "date": 2026.4575,
+   "main_nT": 49926.7,
+   "crust_nT": 95.9,
+   "wmmhr_nT": 49879.3,
+   "err_main": -156.9,
+   "err_sum": -61.0,
+   "err_wmmhr": -204.3
+  },
+  {
+   "id": "FRN",
+   "lat": 37.091,
+   "lon": -119.718,
+   "elev_m": 331.0,
+   "hours": 30,
+   "measured_nT": 47238.8,
+   "spread_nT": 8.4,
+   "date": 2026.4575,
+   "main_nT": 47433.9,
+   "crust_nT": -164.4,
+   "wmmhr_nT": 47480.7,
+   "err_main": 195.1,
+   "err_sum": 30.7,
+   "err_wmmhr": 241.9
+  },
+  {
+   "id": "NEW",
+   "lat": 48.265,
+   "lon": -117.122,
+   "elev_m": 770.0,
+   "hours": 30,
+   "measured_nT": 53505.2,
+   "spread_nT": 8.5,
+   "date": 2026.8991,
+   "main_nT": 53621.2,
+   "crust_nT": -19.6,
+   "wmmhr_nT": 53565.5,
+   "err_main": 116.0,
+   "err_sum": 96.4,
+   "err_wmmhr": 60.3
+  },
+  {
+   "id": "TUC",
+   "lat": 32.174,
+   "lon": -110.733,
+   "elev_m": 946.0,
+   "hours": 30,
+   "measured_nT": 46308.4,
+   "spread_nT": 7.6,
+   "date": 2026.4575,
+   "main_nT": 46018.9,
+   "crust_nT": 136.0,
+   "wmmhr_nT": 46005.9,
+   "err_main": -289.5,
+   "err_sum": -153.6,
+   "err_wmmhr": -302.5
+  }
+ ],
+ "median_abs_error_nT": {
+  "main": 139.7,
+  "main_plus_crust": 50.2,
+  "wmmhr": 139.2
+ },
+ "ship_sum": true,
+ "pattern_check": {
+  "r": 0.853,
+  "blocks_deg": 1.5,
+  "min_r": 0.5
+ },
+ "source": "USGS Geomagnetism Program observatory data, geomag.usgs.gov/ws/data, hourly F",
+ "graded": "2026-12-01"
+}

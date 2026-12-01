@@ -55,7 +55,28 @@
       img.src = url;
     });
   }
+  // meta.encoding 'd2grad' (scripts/emag2_grid.py): zigzag 2-D difference in R,G; running sum
+  // along each row, then down each column. B = 255 marks no data (NaN here).
+  async function decodeGradPng(url, meta) {
+    const im = await loadPixels(url);
+    const W = im.width, H = im.height, px = im.data;
+    if (W !== meta.width || H !== meta.height) throw new Error('grid size mismatch: ' + url);
+    const q = new Float64Array(W * H);
+    for (let j = 0; j < H; j++) {
+      let run = 0;
+      for (let i = 0; i < W; i++) {
+        const p = (j * W + i) * 4, u = px[p] * 256 + px[p + 1];
+        run += (u % 2 === 0) ? u / 2 : -(u + 1) / 2;
+        q[j * W + i] = run + (j ? q[(j - 1) * W + i] : 0);
+      }
+    }
+    const out = new Float32Array(W * H);
+    for (let k = 0; k < W * H; k++) out[k] = px[k * 4 + 2] === 255 ? NaN : q[k] * meta.scale;
+    return out;
+  }
+
   async function decodeValuePng(url, meta) {
+    if (meta.encoding && String(meta.encoding).startsWith('d2grad')) return decodeGradPng(url, meta);
     const im = await loadPixels(url);
     const W = im.width, H = im.height, px = im.data;
     if (W !== meta.width || H !== meta.height) throw new Error('grid size mismatch: ' + url);
@@ -91,14 +112,20 @@
   }
 
   class ScalarGrid {
-    // opts: id, grid {width, height, lon_west, lon_east, lat_north, lat_south}, values,
+    // opts: id, grid {width, height, lon_west, lon_east, lat_north, lat_south, rows}, values,
     //       ramp 'sequential'|'diverging', opacity, beforeId, fixedRange [lo, hi] for Whole range,
-    //       onRange(info) called after each recolour.
+    //       onRange(info) called after each recolour,
+    //       hi {grid, values, fromZoom}: an optional finer level used from that zoom on,
+    //       hatch: draw no-data cells as grey stripes (otherwise they stay clear).
+    // grid.rows: 'mercator' (default; rows evenly spaced in Web Mercator y) or 'latlon' (rows
+    // evenly spaced in latitude, the source cells of a lat/lon grid).
     constructor(map, opts) {
       this.map = map;
       this.id = opts.id;
       this.g = opts.grid;
       this.values = opts.values;
+      this.hiLevel = opts.hi || null;
+      this.hatch = !!opts.hatch;
       this.rampName = opts.ramp || 'sequential';
       this.lut = buildLut(this.rampName);
       this.opacity = opts.opacity == null ? 0.7 : opts.opacity;
@@ -109,7 +136,6 @@
       this.visible = false;
       this.gen = 0;
       this.lo = 0; this.hi = 1;
-      this.yN = mercY(this.g.lat_north); this.yS = mercY(this.g.lat_south);
       this._timer = null;
       this._onMove = () => { clearTimeout(this._timer); this._timer = setTimeout(() => this.recolour(), 200); };
       registry.set(this.id, this);
@@ -119,17 +145,22 @@
     static decodeValuePng(url, meta) { return decodeValuePng(url, meta); }
     static gradient(name) { return cssGradient(name); }
 
-    // Bilinear value at a point (null outside the grid).
+    // The level drawn at zoom z: the finer one from its zoom on, when it has loaded.
+    level(z) {
+      const h = this.hiLevel;
+      return h && h.values && z >= h.fromZoom ? h : { grid: this.g, values: this.values };
+    }
+
+    // Bilinear value at a point (null outside the grid, NaN on a no-data cell). With no array
+    // given, reads the level the map is drawing at its current zoom.
     valueAt(lng, lat, arr) {
-      const a = arr || this.values, g = this.g;
-      if (!(lat <= g.lat_north && lat >= g.lat_south)) return null;
-      lng = ((lng + 540) % 360) - 180;
-      const fx = (lng - g.lon_west) / (g.lon_east - g.lon_west) * (g.width - 1);
-      const fy = (this.yN - mercY(lat)) / (this.yN - this.yS) * (g.height - 1);
-      return bilinear(a, g.width, g.height, fx, fy);
+      let a = arr, g = this.g;
+      if (!a) { const L = this.level(this.map.getZoom()); a = L.values; g = L.grid; }
+      return gridValue(g, a, lng, lat);
     }
 
     setValues(values) { this.values = values; this.recolour(true); }
+    setHi(hi) { this.hiLevel = hi; this.recolour(true); }
     setStretch(on) { this.stretch = !!on; this.recolour(true); }
 
     show() {
@@ -213,8 +244,10 @@
 
     // Draw one 256 px tile: per pixel bilinear value, then the colour table.
     drawTile(canvas, z, x, y) {
-      if (!this.values) return;
-      const g = this.g, n = 2 ** z, W = g.width, H = g.height;
+      const L = this.level(z);
+      if (!L.values) return;
+      const g = L.grid, a = L.values, n = 2 ** z, W = g.width, H = g.height;
+      const latlon = g.rows === 'latlon', yN = mercY(g.lat_north), yS = mercY(g.lat_south);
       const ctx = canvas.getContext('2d');
       const im = ctx.createImageData(TILE, TILE), px = im.data;
       const fxs = new Float32Array(TILE);
@@ -222,15 +255,26 @@
         const lng = ((x + (i + 0.5) / TILE) / n) * 360 - 180;
         fxs[i] = (lng - g.lon_west) / (g.lon_east - g.lon_west) * (W - 1);
       }
-      const k = 255 / (this.hi - this.lo), lo = this.lo, lut = this.lut, a = this.values;
+      const k = 255 / (this.hi - this.lo), lo = this.lo, lut = this.lut;
       const alpha = 255;
       for (let j = 0; j < TILE; j++) {
         const my = Math.PI * (1 - 2 * (y + (j + 0.5) / TILE) / n);   // mercator y of this row
-        if (my > this.yN || my < this.yS) continue;
-        const fy = (this.yN - my) / (this.yN - this.yS) * (H - 1);
+        if (my > yN || my < yS) continue;
+        const fy = latlon
+          ? (g.lat_north - Math.atan(Math.sinh(my)) / D2R) / (g.lat_north - g.lat_south) * (H - 1)
+          : (yN - my) / (yN - yS) * (H - 1);
+        const gy = y * TILE + j;
         for (let i = 0; i < TILE; i++) {
           const v = bilinear(a, W, H, fxs[i], fy);
           if (v === null) continue;
+          if (v !== v) {
+            // no data: grey diagonal stripes on a world-fixed lattice, so they join across tiles
+            if (this.hatch && ((x * TILE + i + gy) & 7) < 2) {
+              const p = (j * TILE + i) * 4;
+              px[p] = 150; px[p + 1] = 150; px[p + 2] = 150; px[p + 3] = 200;
+            }
+            continue;
+          }
           let c = Math.round((v - lo) * k);
           c = c < 0 ? 0 : c > 255 ? 255 : c;
           const p = (j * TILE + i) * 4;
@@ -241,6 +285,17 @@
     }
   }
 
+  function gridValue(g, a, lng, lat) {
+    if (!(lat <= g.lat_north && lat >= g.lat_south)) return null;
+    lng = ((lng + 540) % 360) - 180;
+    const fx = (lng - g.lon_west) / (g.lon_east - g.lon_west) * (g.width - 1);
+    const fy = g.rows === 'latlon'
+      ? (g.lat_north - lat) / (g.lat_north - g.lat_south) * (g.height - 1)
+      : (mercY(g.lat_north) - mercY(lat)) / (mercY(g.lat_north) - mercY(g.lat_south)) * (g.height - 1);
+    return bilinear(a, g.width, g.height, fx, fy);
+  }
+
+  // NaN on any corner gives NaN (a no-data cell is never smeared into its neighbours).
   function bilinear(a, W, H, fx, fy) {
     if (!(fx >= 0 && fx <= W - 1 && fy >= 0 && fy <= H - 1)) return null;
     const i = Math.min(Math.floor(fx), W - 2), j = Math.min(Math.floor(fy), H - 2);
@@ -249,6 +304,7 @@
   }
 
   ScalarGrid.bilinear = bilinear;
+  ScalarGrid.gridValue = gridValue;
   ScalarGrid.mercY = mercY;
   window.ScalarGrid = ScalarGrid;
 })();

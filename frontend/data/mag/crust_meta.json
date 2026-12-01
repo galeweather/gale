@@ -1,0 +1,47 @@
+{
+ "name": "EMAG2v3 crustal magnetic anomaly, 4 km above the geoid",
+ "citation": "Meyer, B., Saltus, R., Chulliat, A. (2017). EMAG2v3: Earth Magnetic Anomaly Grid (2-arc-minute resolution). NOAA NCEI. doi:10.7289/V5H70CVX",
+ "source": "NOAA NCEI EMAG2v3, ncei.noaa.gov/products/earth-magnetic-model-anomaly-grid-2; tiles from the GMT remote data server copy (earth_mag4km_02m_p)",
+ "use_limits": "Not subject to copyright protection within the United States. Not to be used for navigation.",
+ "altitude_km": 4.0,
+ "units": "nT",
+ "scale": 2.0,
+ "encoding": "d2grad: u=R*256+G; d=u/2 (even) or -(u+1)/2 (odd); value_nT = scale * cumsum(cumsum(d) along each row) down each column; B=255 no data, 0 no error estimate, else error = B * err_scale nT",
+ "err_scale": 4.0,
+ "error_grid": null,
+ "layout": "latlon: node (i, j) at lon_west + i*spacing, lat_north - j*spacing (cell centres)",
+ "levels": {
+  "hi": {
+   "lon_west": -129.98333333333332,
+   "lon_east": -60.016666666666666,
+   "lat_north": 54.983333333333334,
+   "lat_south": 20.016666666666666,
+   "width": 2100,
+   "height": 1050,
+   "node_spacing_deg": 0.03333333333333333,
+   "rows": "latlon",
+   "file": "crust_hi.png",
+   "bytes": 1287342
+  },
+  "lo": {
+   "lon_west": -129.95,
+   "lon_east": -60.05,
+   "lat_north": 54.95,
+   "lat_south": 20.05,
+   "width": 700,
+   "height": 350,
+   "node_spacing_deg": 0.1,
+   "rows": "latlon",
+   "file": "crust_lo.png",
+   "bytes": 249779
+  }
+ },
+ "hi_from_zoom": 6,
+ "stats_in_box": {
+  "min": -1422.0,
+  "max": 2254.8,
+  "mean": -0.4,
+  "no_data_fraction": 0.0026
+ },
+ "baked": "2026-12-01"
+}

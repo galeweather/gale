@@ -53,6 +53,7 @@ All free, no API keys required:
 | OpenFreeMap | Basemap, place names (OpenStreetMap data) |
 | AWS Terrain Tiles | Elevation for 3D |
 | NOAA World Magnetic Model WMM2025 (public domain) | Magnetic field test mode (`?lab=1` only): baked once by `scripts/magnetic_grid.py` into `docs/data/mag/`. Model values, not for navigation |
+| EMAG2v3 crustal magnetic anomaly (Meyer, Saltus, Chulliat 2017, doi 10.7289/V5H70CVX; not subject to US copyright) | Crust and local-field estimate in the magnetic test mode, lower 48 box only: baked once by `scripts/emag2_grid.py`, graded against six USGS observatories by `scripts/mag_grade.py`. Measured 4 km up, not for navigation. See `DATA_SOURCES.md` |
 
 ## License
 
