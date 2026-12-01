@@ -1,37 +1,43 @@
 # Gale
 
-Free, open-source weather visualization for the United States. Real-time radar, satellite imagery, HRRR forecasts, and NWS alerts on a single dark map. No accounts, no API keys, no tracking.
+Free, open-source weather map for the United States. Radar, satellite, forecasts and alerts on one dark map. No accounts, no API keys, no tracking.
 
-**[galeweather.github.io/gale](https://galeweather.github.io/gale/)**
+**[galeweather.com](https://galeweather.com/)**
 
 ## What It Does
 
-- **MRMS Radar** — 2-minute refresh with 50-minute animation timeline
-- **GOES Satellite** — visible imagery layer
-- **HRRR Temperature** — color-ramped forecast overlay from 3km model data
-- **NWS Alerts** — severe weather polygons color-coded by severity
-- **Point Forecast** — click anywhere for instant temperature reading + hourly NWS forecast
-- **Search** — find any US location by name
+- **Radar**: MRMS mosaic, refreshed every 2 minutes, with a radar loop on the timeline
+- **Temperature, wind and precipitation**: HRRR forecast layers out to 18 hours, played on the timeline; wind drawn as moving particles
+- **Elevation**: radar drawn in 3D over terrain
+- **Satellite**: GOES imagery
+- **Alerts**: NWS warning polygons colored by severity
+- **Jet stream**: 250 mb winds in knots
+- **2D, Tilt and 3D** views over terrain
+- **Point forecast**: click anywhere for the temperature there and the NWS hourly forecast
+- **Search**: find any US place by name
 
-Wind speed and precipitation layers are coming soon.
+The badge at the bottom right shows which forecast run is on the map and how old it is, and says so plainly when the run is late.
 
 ## Tech
 
-Single HTML file. No build step. No backend.
+One HTML file, no build step, no backend.
 
-MapLibre GL JS renders the map with CARTO Dark basemap and OpenFreeMap vector labels. Weather data comes from free public APIs (Iowa State Mesonet, NWS, NOAA). HRRR temperature tiles are pre-rendered and served from Cloudflare R2.
+MapLibre GL JS draws the map on an OpenFreeMap vector basemap (OpenStreetMap data). Radar, satellite, alerts and point forecasts come straight from free public sources (Iowa State Mesonet, NWS). HRRR forecast images are rendered by a GitHub Actions workflow (`worker/render_all.py`, one image per layer per forecast hour) and served from Cloudflare R2.
 
 ## Run Locally
 
-Open `frontend/index.html` in a browser. That's it.
+Serve `docs/` with any static server (for example `python3 -m http.server` inside `docs/`) and open it in a browser.
 
 ## Project Structure
 
 ```
-frontend/index.html     — the app (~1800 lines)
-frontend/sw.js          — service worker for tile caching
-docs/                   — GitHub Pages mirror (auto-synced from frontend/)
-scripts/                — HRRR/GFS tile generation pipelines
+docs/index.html         the app, served by GitHub Pages
+docs/sw.js              service worker for image caching
+frontend/               copy of docs/
+worker/                 HRRR image renderer (used by the Actions workflow)
+scripts/                atmosphere profile, R2 write budget guard
+coordinator/            volunteer compute work queue (not deployed)
+.github/workflows/      HRRR forecast image pipeline
 ```
 
 ## Data Sources
@@ -41,10 +47,11 @@ All free, no API keys required:
 | Source | Data |
 |--------|------|
 | Iowa State Mesonet | MRMS radar, GOES satellite |
+| NOAA HRRR | Temperature, wind and precipitation forecasts |
 | NWS API | Alerts, point forecasts |
-| Cloudflare R2 | HRRR temperature tiles |
-| Nominatim | Geocoding search |
-| OpenFreeMap | Vector place labels |
+| Nominatim | Place search |
+| OpenFreeMap | Basemap, place names (OpenStreetMap data) |
+| AWS Terrain Tiles | Elevation for 3D |
 
 ## License
 
