@@ -1724,6 +1724,17 @@
   // No custom tile protocol needed — tiles loaded directly via HTTPS.
 
   // ─── Map Setup ──────────────────────────────
+  // ─── Home view: one definition for page load and the Reset button ───
+  // Lower-48 extent (W, S, E, N in degrees), fitted to whatever screen is open.
+  const HOME_BOUNDS = [[-124.8, 24.4], [-66.9, 49.4]];
+  // Room for the top bar, the layer panel (right, desktop) and the
+  // timeline + legend stack at the bottom, so no state hides under a control.
+  function homePadding() {
+    const narrow = window.innerWidth < 600;
+    return narrow ? { top: 60, bottom: 230, left: 10, right: 10 }
+                  : { top: 70, bottom: 130, left: 40, right: 170 };
+  }
+
   const map = new maplibregl.Map({
     container: 'map',
     style: {
@@ -1747,8 +1758,9 @@
           paint: { 'fill-color': '#0b0e13' } }
       ]
     },
-    center: [-96, 39], // USA overview (flies to MN after load)
-    zoom: 4,
+    // Start view = the contiguous US fitted to the viewport (HOME_BOUNDS below)
+    bounds: HOME_BOUNDS,
+    fitBoundsOptions: { padding: homePadding() },
     maxZoom: 12,
     minZoom: 2,
     pitch: 0,
@@ -5651,7 +5663,9 @@
   locateBtn.addEventListener('click', doLocate);
 
   document.getElementById('resetViewBtn').addEventListener('click', () => {
-    map.flyTo({ center: [-94.3, 46.3], zoom: 6, pitch: 45, bearing: 0, duration: 1500 });
+    map.fitBounds(HOME_BOUNDS, { padding: homePadding(), pitch: 0, bearing: 0, duration: 1500 });
+    viewMode = 0;
+    viewBtns.forEach(b => b.classList.toggle('active', parseInt(b.dataset.view) === 0));
     closeSearch();
     clearClickMarker();
   });
