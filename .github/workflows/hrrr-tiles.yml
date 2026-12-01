@@ -107,8 +107,21 @@ jobs:
             --log "$RUNNER_TEMP/r2-sync.log" \
             --output-dir build/r2 --summary
 
-      - name: Keep-alive (re-enable this workflow so the 60-day rule cannot disable it)
+      # Weekly, not every run. Same cron with no keep-alive (Jul 23-31) ran 11.0 times a
+      # day; with an enable PUT on every run (Nov 27-Dec 1) it ran 2.5 a day, 0 failures,
+      # and the workflow's updated_at moved after every run. The PUT is skipped unless the
+      # workflow was last touched 7+ days ago, which still beats the 60-day rule by 8x.
+      - name: Keep-alive (re-enable weekly so the 60-day rule cannot disable it)
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/hrrr-tiles.yml/enable"
+        run: |
+          API="repos/${{ github.repository }}/actions/workflows/hrrr-tiles.yml"
+          LAST=$(gh api "$API" --jq .updated_at) || { echo "::warning::workflow read failed, keep-alive skipped"; exit 0; }
+          AGE=$(python3 -c 'import sys,datetime as d; t=d.datetime.fromisoformat(sys.argv[1].replace("Z","+00:00")); print(int((d.datetime.now(d.timezone.utc)-t).total_seconds()))' "$LAST") \
+            || { echo "::warning::could not parse updated_at '$LAST', keep-alive skipped"; exit 0; }
+          if [ "$AGE" -ge 604800 ]; then
+            gh api -X PUT "$API/enable" && echo "re-enabled (last touched $((AGE/86400)) days ago)"
+          else
+            echo "skip: workflow touched $((AGE/3600)) h ago, under 7 days"
+          fi
