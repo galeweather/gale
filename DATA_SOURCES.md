@@ -36,3 +36,16 @@ run time). The live weather layers are made by the Actions pipeline and are desc
 | Output | `docs/data/mag/crust_grade.json`: quiet-night measured field at BOU, BSL, FRD, FRN, NEW, TUC against the main-field model, main + crust, and WMMHR2025; median errors; whether the sum ships. `--pattern` also checks the crust grid against WMMHR's crust (correlation), and `--pattern-bad` proves that check fails on a flipped grid. |
 | Cadence | By hand, when a grid changes. |
 | Gotchas | Seen 2026-12-01: the hourly product returned only nulls, so hourly means are made from 1-minute data; FRD has no scalar F after 2026-06-26 and NEW none in June 2026, so each station uses its own month (in the script). |
+
+## Live card rows (fetched by the browser, not baked)
+
+Only in the magnetic test mode (`?lab=1`), only when a card opens. At most one request per host per
+card, answers kept in memory 10 minutes (failures 2 minutes), 8 s deadline per request. Code:
+`frontend/mag-lab.js`, section "Today's wiggle".
+
+| | |
+|---|---|
+| Kp | NOAA SWPC `https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json` (about 4.9 KB, 7 days of 3-hour rows, `access-control-allow-origin: *`). SWPC's footer points to the NWS disclaimer, https://www.weather.gov/disclaimer : public domain unless noted, no implied endorsement. Words: SWPC glossary activity levels by a index (quiet 0-7, unsettled 8-15, active 16-29, storm 30 up) on the feed's `a_running`; storm level from the G scale on https://www.swpc.noaa.gov/products/planetary-k-index . |
+| F, 24 h | USGS `https://geomag.usgs.gov/ws/data/?id=<ID>&elements=F&sampling_period=60&format=json&starttime=...&endtime=...` (about 53 KB). Nearest of BOU, BSL, FRD, FRN, NEW, TUC within 2,000 km (coordinates from `https://geomag.usgs.gov/ws/observatories/`). |
+| Ladder | Nearest station first; a station with fewer than 720 of 1,441 readings, or an HTTP error, hands to the next nearest (3 tries); no answer at all from a host ends the ladder; terminal state "live reading unavailable". |
+| Gotchas | Seen 2026-12-01: FRD has no F after 2026-06-26, so a Virginia card uses the next station and names it. USGS 1-minute values are provisional ("adjusted"). Neither host has a robots.txt. OPEN: the usgs.gov copyrights page answered 403 to a plain request, so USGS reuse terms are Assumed public domain (US Government work) until read. |

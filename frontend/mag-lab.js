@@ -5,8 +5,9 @@
 // Data: docs/data/mag/*.png + meta.json, baked offline by scripts/magnetic_grid.py from
 // NOAA WMM2025 (public domain); crust_*.png + crust_meta.json from EMAG2v3 (Meyer, Saltus,
 // Chulliat 2017, doi 10.7289/V5H70CVX) by scripts/emag2_grid.py; crust_grade.json from
-// scripts/mag_grade.py (the six USGS observatories). No network call at run time beyond those
-// static files.
+// scripts/mag_grade.py (the six USGS observatories). Beyond those static files the only run-time
+// calls are the card's live rows (Kp from NOAA SWPC, 24 h of F from the nearest USGS observatory),
+// sent when a card opens and kept in memory; see "Today's wiggle" below.
 //
 // What it draws: field strength (stretch-to-view shading), change per year (shading), the
 // measured crust and the local field estimate (main + crust, lower 48 box), and declination
@@ -91,6 +92,10 @@
   .mag-card .note { font-size: 10px; color: var(--text-muted); margin: -1px 0 3px; }
   .mag-card .src { margin-top: 8px; font-size: 9px; color: var(--text-muted); line-height: 1.35; }
   .mag-card .msg { color: var(--warning); font-size: 12px; margin: 6px 0; }
+  .mag-card .r b.na { color: var(--warning); }
+  .mag-card .wig { color: var(--accent); margin: 2px 0 1px; }
+  .mag-card .wig .spark { display: block; }
+  .mag-card .wig .ax { display: flex; justify-content: space-between; gap: 6px; font-family: var(--mono); font-size: 9px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
   @media (max-width: 640px) {
     .mag-legend { left: 10px; right: 10px; width: auto; bottom: 16px; }
     .mag-card { top: auto; bottom: 16px; left: 10px; right: 10px; width: auto; z-index: 130; }
@@ -553,6 +558,180 @@
     if (/^[rtwpseja]$/i.test(e.key)) e.stopPropagation();
   }, true);
 
+  // ─── Today's wiggle: live Kp and the nearest USGS observatory (card open only) ───
+  // Two requests at most per card open, none on pan or zoom, none before a card opens, and
+  // answers kept in memory for LIVE_TTL so a nearby reopen or a card redraw sends nothing.
+  // Kp: NOAA SWPC planetary K-index, services.swpc.noaa.gov (no robots.txt, 404, read
+  //   2026-12-01). SWPC's footer points to the NWS disclaimer, https://www.weather.gov/disclaimer
+  //   (read 2026-12-01): NWS pages are public domain unless noted; no endorsement may be implied.
+  //   Words: SWPC glossary, https://www.swpc.noaa.gov/content/space-weather-glossary, "geomagnetic
+  //   activity" by a index: quiet 0-7, unsettled 8-15, active 16-29, storm 30 and up (applied to
+  //   the 3-hour a_running value in the same feed). Storm level: NOAA G scale, Kp 5 = G1, 6 = G2,
+  //   7 = G3, 8 and 9- = G4, 9o = G5, https://www.swpc.noaa.gov/products/planetary-k-index.
+  // F: USGS Geomagnetism Program web service, geomag.usgs.gov/ws/data (robots.txt is a 301 to
+  //   an HTML page, no rules, read 2026-12-01). Observatory coordinates from
+  //   https://geomag.usgs.gov/ws/observatories/ (read 2026-12-01). USGS reuse terms: the
+  //   copyrights-and-credits page on usgs.gov answered 403 to a plain request on 2026-12-01 and
+  //   was not retried; US Government work is Assumed public domain, OPEN until read.
+  // Data are the observatory's provisional ("adjusted") 1-minute total field, not final values.
+  const KP_URL = 'https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json';
+  const OBS = [   // id, name, lon, lat (USGS listing; lon given there as 0-360 east)
+    ['BOU', 'Boulder', -105.237, 40.137], ['BSL', 'Stennis Space Center', -89.635, 30.350],
+    ['FRD', 'Fredericksburg', -77.373, 38.205], ['FRN', 'Fresno', -119.718, 37.091],
+    ['NEW', 'Newport', -117.122, 48.265], ['TUC', 'Tucson', -110.733, 32.174]];
+  // ASSUMPTION: a reading more than 2,000 km away says little about the clicked place.
+  // KPI: a reader in the lower 48 always gets a station; Alaska, Hawaii and abroad get none.
+  // CHECK: revisit if observatories outside the lower 48 are added to OBS.
+  const LIVE_MAX_KM = 2000;
+  const LIVE_RUNGS = 3;           // nearest stations tried in order before "unavailable"
+  const LIVE_TTL = 10 * 60e3;     // answers reused for 10 min (Kp is 3-hourly, F 1-minute)
+  const LIVE_FAIL_TTL = 2 * 60e3; // a failure is not retried for 2 min, so a redraw cannot loop
+  const LIVE_DEADLINE = 8000;     // per request; a hung socket ends as "unavailable"
+  const MIN_READINGS = 720;       // half of the 1,441 minutes, else the station counts as empty
+  const liveCache = new Map();    // key -> { t, p (promise), v (value), err }
+
+  function kmBetween(lng1, lat1, lng2, lat2) {
+    const a = Math.sin((lat2 - lat1) * D2R / 2) ** 2 +
+      Math.cos(lat1 * D2R) * Math.cos(lat2 * D2R) * Math.sin((lng2 - lng1) * D2R / 2) ** 2;
+    return 2 * 6371 * Math.asin(Math.sqrt(a));
+  }
+  async function liveJson(url) {
+    const ac = new AbortController(), timer = setTimeout(() => ac.abort(), LIVE_DEADLINE);
+    let r;
+    try {
+      r = await fetch(url, { signal: ac.signal, cache: 'no-store', credentials: 'omit' });
+    } catch (e) {
+      // No answer at all (blocked, offline, or past the deadline): the host is down for this
+      // card, so the ladder stops here instead of asking the same host again.
+      const err = new Error('no answer'); err.hostDown = true; clearTimeout(timer); throw err;
+    }
+    try {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return await r.json();
+    } finally { clearTimeout(timer); }
+  }
+  // One cache door for both hosts: a live entry is reused, an in-flight one is shared.
+  function cached(key, make) {
+    const e = liveCache.get(key), now = Date.now();
+    if (e && (e.v === undefined && !e.err || now - e.t < (e.err ? LIVE_FAIL_TTL : LIVE_TTL))) return e;
+    const n = { t: now, v: undefined, err: null, p: null };
+    n.p = make().then(v => { n.v = v; n.t = Date.now(); }, err => { n.err = err || new Error('failed'); n.t = Date.now(); });
+    liveCache.set(key, n);
+    return n;
+  }
+  async function fetchKp() {
+    const d = await liveJson(KP_URL);
+    if (!Array.isArray(d)) throw new Error('Kp: not a list');
+    // Rows are {time_tag, Kp, a_running}; older feeds were arrays with a header row.
+    const rows = d.map(r => Array.isArray(r) ? { time_tag: r[0], Kp: parseFloat(r[1]), a_running: parseFloat(r[2]) } : r)
+      .filter(r => r && typeof r.time_tag === 'string' && isFinite(parseFloat(r.Kp)));
+    if (!rows.length) throw new Error('Kp: no rows');
+    const last = rows[rows.length - 1];
+    const start = Date.parse(last.time_tag.replace(' ', 'T') + (/Z$/.test(last.time_tag) ? '' : 'Z'));
+    if (!isFinite(start)) throw new Error('Kp: bad time');
+    return { kp: parseFloat(last.Kp), a: parseFloat(last.a_running), start };
+  }
+  async function fetchF(id) {
+    const end = new Date(Math.floor(Date.now() / 60e3) * 60e3), start = new Date(end.getTime() - 24 * 3600e3);
+    const iso = d => d.toISOString().replace('.000Z', 'Z');
+    const d = await liveJson(`https://geomag.usgs.gov/ws/data/?id=${id}&elements=F&sampling_period=60&format=json&starttime=${iso(start)}&endtime=${iso(end)}`);
+    const times = d && d.times, series = d && d.values && d.values[0] && d.values[0].values;
+    if (!Array.isArray(times) || !Array.isArray(series) || times.length !== series.length) throw new Error('F: bad shape');
+    const pts = [];
+    for (let k = 0; k < series.length; k++) {
+      const v = series[k], t = Date.parse(times[k]);
+      if (typeof v === 'number' && isFinite(v) && isFinite(t)) pts.push([t, v]);
+    }
+    return { start: start.getTime(), end: end.getTime(), pts, empty: pts.length < MIN_READINGS };
+  }
+  // The ladder: nearest observatory first; an empty or failed one hands over to the next
+  // nearest within LIVE_MAX_KM, at most LIVE_RUNGS tries; then "live reading unavailable".
+  function stationsNear(lng, lat) {
+    return OBS.map(o => ({ id: o[0], name: o[1], km: kmBetween(lng, lat, o[2], o[3]) }))
+      .filter(o => o.km <= LIVE_MAX_KM).sort((a, b) => a.km - b.km).slice(0, LIVE_RUNGS);
+  }
+  // Walks the ladder using only what is already settled; returns what the row can show now
+  // plus the next station to ask, if any.
+  function liveStep(near) {
+    const skipped = [];
+    for (const s of near) {
+      const e = liveCache.get('F:' + s.id);
+      if (!e || (e.v === undefined && !e.err) || Date.now() - e.t >= (e.err ? LIVE_FAIL_TTL : LIVE_TTL)) {
+        return { pending: s, skipped };
+      }
+      if (e.err && e.err.hostDown) return { none: true, hostDown: true, skipped };
+      if (e.err || e.v.empty) { skipped.push(s); continue; }
+      return { station: s, data: e.v, skipped };
+    }
+    return { none: true, skipped };
+  }
+
+  function kpWords(kp, a) {
+    let w = !isFinite(a) ? null : a < 8 ? 'quiet' : a < 16 ? 'unsettled' : a < 30 ? 'active' : 'storm';
+    if (kp >= 4.67) {   // Kp "5-" and up is G1 on the NOAA scale
+      const g = kp >= 9 ? 5 : Math.min(4, Math.round(kp) - 4);
+      return `storm (G${g})`;
+    }
+    if (!w) w = kp < 2.67 ? 'quiet' : kp < 3.67 ? 'unsettled' : 'active';
+    return w;
+  }
+  const clock = ms => new Date(ms).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
+  function sparkSvg(d) {
+    const W = 252, H = 34, pad = 1;
+    let lo = Infinity, hi = -Infinity;
+    for (const [, v] of d.pts) { if (v < lo) lo = v; if (v > hi) hi = v; }
+    const span = Math.max(hi - lo, 1);
+    let path = '', prev = -Infinity;
+    for (const [t, v] of d.pts) {
+      const x = ((t - d.start) / (d.end - d.start)) * (W - 2 * pad) + pad;
+      const y = pad + (hi - v) / span * (H - 2 * pad);
+      path += (t - prev > 5 * 60e3 ? 'M' : 'L') + x.toFixed(1) + ' ' + y.toFixed(1);   // gaps over 5 min break the line
+      prev = t;
+    }
+    return { lo, hi, svg: `<svg class="spark" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" preserveAspectRatio="none" role="img" aria-label="Field strength over the last 24 hours, ${fmtInt(lo)} to ${fmtInt(hi)} nT"><path d="${path}" fill="none" stroke="currentColor" stroke-width="1.2" vector-effect="non-scaling-stroke"/></svg>` };
+  }
+  const UNAVAILABLE = 'live reading unavailable';
+  const RETRY = 'Reopen the card in a few minutes to try again.';
+  // Card rows for today. Starts the fetches this card needs (never more than one per host)
+  // and reports whether anything is still on its way.
+  function liveRows(lng, lat, p) {
+    const kpE = cached('kp', fetchKp);
+    let kpHtml;
+    if (kpE.v) {
+      const k = kpE.v;
+      kpHtml = `<div class="r"><span>Kp (planet-wide)</span><b>${k.kp.toFixed(2)}, ${kpWords(k.kp, k.a)}</b></div>` +
+        `<div class="note">Scale 0 to 9, for the 3 hours from ${clock(k.start)}. NOAA Space Weather Prediction Center.</div>`;
+    } else if (kpE.err) kpHtml = `<div class="r"><span>Kp (planet-wide)</span><b class="na">${UNAVAILABLE}</b></div>` +
+      `<div class="note">NOAA did not answer. ${RETRY}</div>`;
+    else kpHtml = `<div class="r"><span>Kp (planet-wide)</span><b>loading from NOAA…</b></div>`;
+    const waiting = [kpE.v || kpE.err ? null : kpE.p];
+
+    const near = stationsNear(lng, lat);
+    let fHtml;
+    if (!near.length) {
+      fHtml = `<div class="r"><span>Today’s wiggle</span><b>no observatory near</b></div>` +
+        `<div class="note">USGS lower 48 observatories only, within ${fmtInt(LIVE_MAX_KM)} km.</div>`;
+    } else {
+      const st = liveStep(near);
+      if (st.pending) waiting.push(cached('F:' + st.pending.id, () => fetchF(st.pending.id)).p);
+      const skippedNote = st.skipped.length
+        ? ` ${st.skipped.map(s => s.name).join(' and ')} (nearer) had no recent readings.` : '';
+      if (st.station) {
+        const s = st.station, sp = sparkSvg(st.data), moved = sp.hi - sp.lo;
+        fHtml = `<div class="r"><span>Today moved</span><b>${fmtInt(moved)} nT</b></div>` +
+          `<div class="wig">${sp.svg}<div class="ax"><span>24 h ago</span><span>${fmtInt(sp.lo)} to ${fmtInt(sp.hi)} nT</span><span>${clock(st.data.pts[st.data.pts.length - 1][0])}</span></div></div>` +
+          `<div class="note">At the USGS ${s.name} observatory, ${fmtInt(s.km)} km away; a year here moves ${fmtInt(Math.abs(p.fdot))} nT.${skippedNote} Provisional 1-minute readings.</div>`;
+      } else if (st.pending) {
+        fHtml = `<div class="r"><span>Today’s wiggle</span><b>loading…</b></div>` +
+          `<div class="note">USGS ${st.pending.name} observatory, ${fmtInt(st.pending.km)} km away.</div>`;
+      } else {
+        fHtml = `<div class="r"><span>Today’s wiggle</span><b class="na">${UNAVAILABLE}</b></div>` +
+          `<div class="note">${st.hostDown ? 'USGS did not answer.' : `No recent readings from ${near.map(s => s.name).join(', ')}.`} ${RETRY}</div>`;
+      }
+    }
+    return { html: fHtml + kpHtml, waiting: waiting.filter(Boolean) };
+  }
+
   // ─── Card ───
   function refreshCard() { if (cardLngLat && card.classList.contains('open')) openCard(cardLngLat[0], cardLngLat[1]); }
   function crustRows(p) {
@@ -581,6 +760,7 @@
       el.style.cssText = 'width:14px;height:14px;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 2px rgba(0,0,0,0.6)';
       marker = new maplibregl.Marker({ element: el }).setLngLat([lng, lat]).addTo(map);
     } else marker.setLngLat([lng, lat]);
+    let live = null;
     if (expired()) {
       card.innerHTML = `<button class="x" aria-label="Close">×</button><div class="h">Magnetic field</div><div class="p">${where(lng, lat)}</div>` +
         `<div class="msg">Model expired ${meta ? meta.valid_until : 2030}, values not shown</div><div class="src">${SRC()}</div>`;
@@ -592,12 +772,14 @@
         const trend = p.fdot < 0 ? 'falling' : 'rising';
         const useLocal = crust.state === 'ok' && crust.grade && crust.grade.ship_sum && typeof p.crust === 'number' && p.crust === p.crust;
         const headF = useLocal ? p.f + p.crust : p.f;
+        live = liveRows(lng, lat, p);
         card.innerHTML =
           `<button class="x" aria-label="Close">×</button>` +
           `<div class="h">${(headF / 1000).toFixed(2)} µT${useLocal ? ' here (estimate)' : ''}, ${trend} ${fmtInt(Math.abs(p.fdot))} nT a year</div>` +
           `<div class="p">${where(lng, lat)}</div>` +
           `<div class="r"><span>${useLocal ? 'Main field (model)' : 'Field strength'}</span><b>${(p.f / 1000).toFixed(2)} µT ± ${(p.uncF / 1000).toFixed(2)}</b></div>` +
           `<div class="r"><span>Change per year</span><b>${sign(p.fdot)}${fmtInt(Math.abs(p.fdot))} nT (${sign(p.fdotPct)}${Math.abs(p.fdotPct).toFixed(2)}%)</b></div>` +
+          live.html +
           `<div class="r"><span>Since 2015</span><b>${sign(p.since2015)}${fmtInt(Math.abs(p.since2015))} nT (${sign(p.since2015Pct)}${Math.abs(p.since2015Pct).toFixed(2)}%)</b></div>` +
           `<div class="r"><span>Declination</span><b>${decl(p.d)} ± ${p.uncD.toFixed(1)}°</b></div>` +
           `<div class="note">A compass here points ${Math.abs(p.d).toFixed(1)}° ${p.d < 0 ? 'west' : 'east'} of true north.</div>` +
@@ -607,6 +789,10 @@
     }
     card.querySelector('.x').addEventListener('click', closeCard);
     card.classList.add('open');
+    // Each live answer redraws this card once when it lands, if the card still shows this point.
+    if (live) live.waiting.forEach(pr => pr.then(() => {
+      if (cardLngLat && cardLngLat[0] === lng && cardLngLat[1] === lat) refreshCard();
+    }));
   }
   map.on('click', (e) => {
     if (mode !== 'magnetic') return;
@@ -616,6 +802,7 @@
   // Hooks for headless acceptance checks.
   window.__galeMag = {
     setMode, openCard, closeCard, pointValues,
+    liveCacheKeys: () => [...liveCache.keys()],
     setShade: s => { shade = s; applyShade(); },
     setStretch: on => { if (!gridF) return false; setStretchAll(on); return true; },
     crustAt,

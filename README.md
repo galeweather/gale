@@ -54,6 +54,8 @@ All free, no API keys required:
 | AWS Terrain Tiles | Elevation for 3D |
 | NOAA World Magnetic Model WMM2025 (public domain) | Magnetic field test mode (`?lab=1` only): baked once by `scripts/magnetic_grid.py` into `docs/data/mag/`. Model values, not for navigation |
 | EMAG2v3 crustal magnetic anomaly (Meyer, Saltus, Chulliat 2017, doi 10.7289/V5H70CVX; not subject to US copyright) | Crust and local-field estimate in the magnetic test mode, lower 48 box only: baked once by `scripts/emag2_grid.py`, graded against six USGS observatories by `scripts/mag_grade.py`. Measured 4 km up, not for navigation. See `DATA_SOURCES.md` |
+| NOAA SWPC planetary K-index (`services.swpc.noaa.gov/products/noaa-planetary-k-index.json`) | Magnetic test mode card only: the latest 3-hour Kp with a plain word (SWPC glossary activity levels, NOAA G scale). Fetched by the browser when a card opens, kept in memory 10 minutes |
+| USGS Geomagnetism Program observatories BOU, BSL, FRD, FRN, NEW, TUC (`geomag.usgs.gov/ws/data`, station list `geomag.usgs.gov/ws/observatories`) | Magnetic test mode card only: the last 24 hours of 1-minute total field from the nearest observatory with recent readings, drawn as one small line beside the yearly drift. Provisional data; fetched by the browser when a card opens, kept in memory 10 minutes |
 
 ## License
 
