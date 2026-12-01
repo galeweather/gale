@@ -80,10 +80,12 @@
   /* MapLibre overrides */
   /* Attribution: collapsed (i) button by default, minimal when expanded */
   .maplibregl-ctrl-attrib { font-size: 9px !important; background: rgba(0,0,0,0.4) !important; border-radius: 4px !important; }
-  .maplibregl-ctrl-attrib a { color: rgba(255,255,255,0.35) !important; text-decoration: none !important; }
+  .maplibregl-ctrl-attrib a { color: rgba(255,255,255,0.55) !important; text-decoration: none !important; }
   .maplibregl-ctrl-attrib:not(.maplibregl-compact-show) { background: transparent !important; }
   .maplibregl-ctrl-attrib.maplibregl-compact::after { background-color: rgba(255,255,255,0.15) !important; width: 20px !important; height: 20px !important; }
-  .maplibregl-ctrl-attrib .maplibregl-ctrl-attrib-inner { color: rgba(255,255,255,0.35) !important; }
+  .maplibregl-ctrl-attrib .maplibregl-ctrl-attrib-inner { color: rgba(255,255,255,0.55) !important; }
+  /* Map credits sit above the timeline bar (z-index 100) so they stay visible. */
+  .maplibregl-ctrl-bottom-left { z-index: 101; max-width: 290px; }
   .maplibregl-ctrl-group {
     background: var(--bg-panel) !important;
     border: 1px solid var(--border-subtle) !important;
@@ -1184,7 +1186,8 @@
     .timeline-bar { padding: 30px 10px 10px; }
     .legend { left: 10px; bottom: 66px; }
     /* Move freshness badge to the left, above legend */
-    .freshness { bottom: 88px; left: 10px; right: auto; }
+    .freshness { bottom: 136px; left: 10px; right: auto; }
+    .maplibregl-ctrl-bottom-left { bottom: 160px; }
     /* Make MapLibre zoom +/- buttons horizontal */
     .maplibregl-ctrl-bottom-right {
       bottom: 66px !important;
@@ -1306,106 +1309,6 @@
     border-radius: 2px;
   }
 
-  /* ═══════════════════════════════════════════
-     WEATHER SUMMARY BANNER
-     ═══════════════════════════════════════════ */
-  .summary-banner {
-    position: fixed;
-    top: 72px;
-    left: 16px;
-    z-index: 99;
-    pointer-events: auto;
-    max-width: 420px;
-    width: calc(100% - 32px);
-  }
-  .summary-header {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 14px;
-    background: var(--bg-panel);
-    backdrop-filter: blur(20px);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius);
-    cursor: pointer;
-    box-shadow: var(--shadow-md);
-    transition: border-color var(--transition);
-    user-select: none;
-  }
-  .summary-header:hover {
-    border-color: var(--border-active);
-  }
-  .summary-header svg {
-    flex-shrink: 0;
-    width: 16px;
-    height: 16px;
-    color: var(--accent);
-  }
-  .summary-title {
-    font-size: 12px;
-    font-weight: 600;
-    letter-spacing: 0.02em;
-    color: var(--text-primary);
-    white-space: nowrap;
-  }
-  .summary-chevron {
-    margin-left: auto;
-    width: 14px;
-    height: 14px;
-    color: var(--text-muted);
-    transition: transform var(--transition);
-    flex-shrink: 0;
-  }
-  .summary-banner.open .summary-chevron {
-    transform: rotate(180deg);
-  }
-  .summary-body {
-    display: none;
-    margin-top: 6px;
-    padding: 16px 18px;
-    background: var(--bg-panel);
-    backdrop-filter: blur(20px);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius);
-    box-shadow: var(--shadow-lg);
-    max-height: 50vh;
-    overflow-y: auto;
-  }
-  .summary-banner.open .summary-body {
-    display: block;
-  }
-  .summary-text {
-    font-size: 13px;
-    line-height: 1.65;
-    color: var(--text-secondary);
-  }
-  .summary-text p {
-    margin-bottom: 12px;
-  }
-  .summary-text p:last-child {
-    margin-bottom: 0;
-  }
-  .summary-meta {
-    margin-top: 12px;
-    padding-top: 10px;
-    border-top: 1px solid var(--border-subtle);
-    font-size: 10px;
-    font-family: var(--mono);
-    color: var(--text-muted);
-  }
-  .summary-loading {
-    color: var(--text-muted);
-    font-size: 12px;
-    font-style: italic;
-  }
-
-  @media (max-width: 640px) {
-    .summary-banner {
-      top: 62px;
-      left: 10px;
-      max-width: calc(100% - 20px);
-    }
-  }
 </style>
 </head>
 <body>
@@ -1475,27 +1378,6 @@
   </button>
 </div>
 
-<!-- ════════════════════════════════════════════
-     4-DAY WEATHER SUMMARY
-     ════════════════════════════════════════════ -->
-<div class="summary-banner" id="summaryBanner" style="display:none">
-  <div class="summary-header" id="summaryToggle" role="button" tabindex="0" aria-expanded="false" aria-controls="summaryBody">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/>
-      <circle cx="12" cy="12" r="5"/>
-    </svg>
-    <span class="summary-title">4-Day Weather Summary — Twin Cities</span>
-    <svg class="summary-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-      <polyline points="6 9 12 15 18 9"/>
-    </svg>
-  </div>
-  <div class="summary-body" id="summaryBody" role="region" aria-label="4-day weather summary">
-    <div class="summary-text" id="summaryText">
-      <p class="summary-loading">Loading forecast...</p>
-    </div>
-    <div class="summary-meta" id="summaryMeta"></div>
-  </div>
-</div>
 
 <!-- ════════════════════════════════════════════
      LAYER SIDEBAR
@@ -1843,25 +1725,22 @@
       version: 8,
       name: 'Gale Dark',
       glyphs: 'https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf',
+      // Ground = OpenFreeMap vector tiles (free, keyless, OSM data under ODbL;
+      // https://openfreemap.org). CARTO raster tiles were dropped: since 2026-09
+      // every tile returns an "API KEY REQUIRED" image. The same 'labels' source
+      // feeds water, borders, roads and place names added in the load handler.
       sources: {
-        'carto-dark': {
-          type: 'raster',
-          tiles: [
-            'https://a.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}@2x.png',
-            'https://b.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}@2x.png',
-            'https://c.basemaps.cartocdn.com/dark_nolabels/{z}/{x}/{y}@2x.png'
-          ],
-          tileSize: 256,
-          attribution: '&copy; <a href="https://carto.com">CARTO</a> &copy; <a href="https://osm.org">OSM</a>'
+        'labels': {
+          type: 'vector',
+          url: 'https://tiles.openfreemap.org/planet',
+          attribution: '<a href="https://openfreemap.org">OpenFreeMap</a> &copy; <a href="https://www.openmaptiles.org/">OpenMapTiles</a> Data from <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
         }
       },
-      layers: [{
-        id: 'carto-dark-layer',
-        type: 'raster',
-        source: 'carto-dark',
-        minzoom: 0,
-        maxzoom: 19
-      }]
+      layers: [
+        { id: 'ground', type: 'background', paint: { 'background-color': '#15181c' } },
+        { id: 'ground-water', type: 'fill', source: 'labels', 'source-layer': 'water',
+          paint: { 'fill-color': '#0b0e13' } }
+      ]
     },
     center: [-96, 39], // USA overview (flies to MN after load)
     zoom: 4,
@@ -1873,7 +1752,7 @@
   });
 
   window.__galeMap = map;  // headless screenshot checks (KICKOFF item C)
-  map.addControl(new maplibregl.AttributionControl({ compact: true, customAttribution: '© CARTO © OSM' }), 'bottom-left');
+  map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-left');
   map.addControl(new maplibregl.NavigationControl({ showCompass: true }), 'bottom-right');
 
   // ─── Tile Base URL (Cloudflare R2) ────────────
@@ -3081,11 +2960,8 @@
       }
     });
 
-    // OpenFreeMap vector source — used by water, boundaries, roads, and place labels
-    map.addSource('labels', {
-      type: 'vector',
-      url: 'https://tiles.openfreemap.org/planet'
-    });
+    // OpenFreeMap vector source 'labels' is declared in the initial style (it is
+    // also the ground); used here by water, boundaries, roads, and place labels.
 
     // Water bodies — lakes, rivers, coastline for orientation
     map.addLayer({
@@ -4493,7 +4369,8 @@
       map.getSource('radar').setTiles([
         `https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/nexrad-n0q-900913/{z}/{x}/{y}.png?_=${ts}`
       ]);
-      document.getElementById('freshnessText').textContent = `MRMS ${new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})}`;
+      radarStamp = `radar ${new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})}`;
+      renderFreshness();
     }
   }, 120000); // 2 minutes
 
@@ -4502,17 +4379,60 @@
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 
+  // ─── Forecast age badge (the one writer of #freshnessText) ─────
+  // Age is measured from the run's own model time in metadata.json
+  // (hrrr_date + hrrr_hour), so a run the pipeline never replaced shows its real age.
+  // ASSUMPTION: the HRRR workflow runs hourly at :20 (.github/workflows/hrrr-tiles.yml) and a run lands about 1.5 h after its model time, so the newest run is never more than 3 h old when the schedule holds.
+  // KPI: if Actions shows hourly runs while visitors still see "late", the ceiling is too tight; if runs are hours apart and the badge never says "late", it is too loose.
+  // CHECK: re-set whenever the cron in hrrr-tiles.yml changes.
+  const HRRR_STALE_HOURS = 3;
+  // HRRR files run out at f18, so a run more than 18 h old has no forecast hours left.
+  const HRRR_DEAD_HOURS = 18;
+  let hrrrRunMs = null;
+  let hrrrRunLabel = '';
+  let radarStamp = 'radar live';
+
+  function setHrrrRun(date, hour) {
+    if (!/^\d{8}$/.test(date || '') || !/^\d{1,2}$/.test(hour || '')) return;
+    const h = parseInt(hour, 10);
+    hrrrRunMs = Date.UTC(+date.slice(0, 4), +date.slice(4, 6) - 1, +date.slice(6, 8), h);
+    const day = new Date(hrrrRunMs).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+    hrrrRunLabel = `${day} ${String(h).padStart(2, '0')}Z`;
+  }
+
+  function renderFreshness() {
+    const el = document.getElementById('freshnessText');
+    const dot = document.querySelector('.freshness-dot');
+    if (hrrrRunMs === null) { el.textContent = radarStamp; return; }
+    const ageH = Math.max(0, (Date.now() - hrrrRunMs) / 3600000);
+    const age = ageH < 1 ? 'under 1 h old'
+      : ageH < 48 ? `${Math.floor(ageH)} h old`
+      : `${Math.floor(ageH / 24)} days old`;
+    if (ageH > HRRR_DEAD_HOURS) {
+      el.textContent = `Forecast offline since ${hrrrRunLabel} · ${radarStamp}`;
+      if (dot) dot.style.background = 'var(--danger)';
+    } else if (ageH > HRRR_STALE_HOURS) {
+      el.textContent = `Forecast ${hrrrRunLabel} · ${age}, late · ${radarStamp}`;
+      if (dot) dot.style.background = 'var(--warning)';
+    } else {
+      el.textContent = `Forecast ${hrrrRunLabel} · ${age} · ${radarStamp}`;
+      if (dot) dot.style.background = '';
+    }
+  }
+  setInterval(renderFreshness, 60000);
+
   // ─── Smart HRRR Freshness (skip network when no new data exists) ─────
   let lastTempRun = '';
 
   // Restore last known run from localStorage (instant display, no network)
-  const storedHrrr = JSON.parse(localStorage.getItem('gale_hrrr') || 'null');
+  let storedHrrr = null;
+  try { storedHrrr = JSON.parse(localStorage.getItem('gale_hrrr') || 'null'); } catch (e) { storedHrrr = null; }
   if (storedHrrr) {
     lastTempRun = storedHrrr.run;
     imgVersion = `${storedHrrr.date}${storedHrrr.hour}`;
-    document.getElementById('freshnessText').textContent =
-      `HRRR ${storedHrrr.hour}Z · MRMS live`;
+    setHrrrRun(storedHrrr.date, storedHrrr.hour);
   }
+  renderFreshness();
 
   function applyForecastInterpolation() {
     // Temp overlay opacity — keep it subtle so it doesn't overwhelm other layers.
@@ -4635,6 +4555,8 @@
       localStorage.setItem('gale_hrrr', JSON.stringify({
         run: meta.hrrr_run, date: meta.hrrr_date, hour: meta.hrrr_hour
       }));
+      setHrrrRun(meta.hrrr_date, meta.hrrr_hour);
+      renderFreshness();
 
       if (meta.hrrr_run && meta.hrrr_run !== lastTempRun) {
         lastTempRun = meta.hrrr_run;
@@ -4654,8 +4576,6 @@
         // Reload wind particle textures
         if (windParticleLayer && windParticleLayer.reloadWind) windParticleLayer.reloadWind();
         setTimeout(updateAllLabels, 1000);
-        document.getElementById('freshnessText').textContent =
-          `HRRR ${meta.hrrr_hour}Z · MRMS live`;
       }
     } catch (e) { /* offline — SW serves cached tiles */ }
   }
@@ -6281,49 +6201,6 @@
 
 })();
 
-// ═══════════════════════════════════════════
-// 4-DAY WEATHER SUMMARY (Twin Cities)
-// Source: NWS MPX gridpoint → Haiku summary, generated every 6h via GitHub Actions
-// Stored on R2 at summary/forecast.json
-// ═══════════════════════════════════════════
-(function() {
-  const SUMMARY_URL = 'https://pub-9975b1cfcbf9480f9e1333c7e208a6ce.r2.dev/summary/forecast.json';
-  const banner = document.getElementById('summaryBanner');
-  const toggle = document.getElementById('summaryToggle');
-  const textEl = document.getElementById('summaryText');
-  const metaEl = document.getElementById('summaryMeta');
-
-  // Toggle open/close
-  toggle.addEventListener('click', () => {
-    banner.classList.toggle('open');
-    toggle.setAttribute('aria-expanded', banner.classList.contains('open'));
-  });
-  toggle.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle.click(); }
-  });
-
-  // Fetch summary from R2
-  fetch(SUMMARY_URL + '?_=' + Date.now())
-    .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
-    .then(data => {
-      // Convert plain text paragraphs to HTML (strip any markdown headers that slip through)
-      const clean = data.summary.replace(/^#+\s+.*\n*/gm, '').trim();
-      const paragraphs = clean.split(/\n\n+/).filter(Boolean);
-      textEl.innerHTML = paragraphs.map(p => '<p>' + p.replace(/\n/g, ' ') + '</p>').join('');
-
-      // Show generation time
-      const genDate = new Date(data.generated_at);
-      const ago = Math.round((Date.now() - genDate.getTime()) / 60000);
-      const agoText = ago < 60 ? ago + ' min ago' : Math.round(ago / 60) + 'h ago';
-      metaEl.textContent = 'Updated ' + agoText + ' · Source: NWS Minneapolis (MPX)';
-
-      banner.style.display = '';
-    })
-    .catch(() => {
-      // Silently hide banner if no summary available yet
-      banner.style.display = 'none';
-    });
-})();
 </script>
 </body>
 </html>
