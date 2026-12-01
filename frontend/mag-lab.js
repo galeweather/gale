@@ -53,14 +53,14 @@
   const sidebar = document.querySelector('.sidebar');
   const css = document.createElement('style');
   css.textContent = `
-  .lab-modes { width: 0; min-width: 100%; box-sizing: border-box; display: flex; gap: 2px; padding: 2px; margin-bottom: 4px; background: rgba(255,255,255,0.04); border-radius: var(--radius-sm); }
-  .lab-modes button { flex: 1; min-width: 0; padding: 6px 8px; border: none; border-radius: 6px; background: transparent; color: var(--text-secondary); font: 500 11px var(--font); cursor: pointer; white-space: nowrap; }
+  .lab-modes { box-sizing: border-box; display: flex; gap: 2px; padding: 2px; margin-bottom: 4px; background: rgba(255,255,255,0.04); border-radius: var(--radius-sm); }
+  .lab-modes button { flex: 1 1 auto; min-width: 0; padding: 6px 6px; border: none; border-radius: 6px; background: transparent; color: var(--text-secondary); font: 500 11px var(--font); cursor: pointer; white-space: nowrap; }
   .lab-modes button[aria-checked="true"] { background: var(--accent-dim); color: var(--accent); }
   .lab-modes button.failed { color: var(--warning); white-space: normal; }
   .mag-ctl { display: none; }
   body.lab-mag .mag-ctl { display: flex; }
-  body.lab-mag .sidebar > .layer-btn:not(.mag-ctl), body.lab-mag #legend, body.lab-mag .freshness,
-  body.lab-mag .timeline-bar, body.lab-mag .forecast-drawer { display: none !important; }
+  body.lab-alt .sidebar > .layer-btn:not(.mag-ctl):not(.ocean-ctl), body.lab-alt #legend, body.lab-alt .freshness,
+  body.lab-alt .timeline-bar, body.lab-alt .forecast-drawer { display: none !important; }
   .mag-legend { position: fixed; left: 16px; bottom: 24px; z-index: 100; display: none; width: 260px; padding: 8px 12px;
     background: var(--bg-panel); backdrop-filter: blur(16px); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
     font: 10px var(--font); color: var(--text-secondary); }
@@ -149,8 +149,9 @@
   if (helpCard) {
     const sec = document.createElement('div');
     sec.className = 'help-section';
-    sec.innerHTML = '<div class="help-section-title">Magnetic mode (test)</div>' +
-      '<div class="help-row"><span class="help-desc">Magnetic values come from the NOAA World Magnetic Model and the EMAG2v3 crustal grid and are not for navigation.</span></div>';
+    sec.innerHTML = '<div class="help-section-title">Ocean and Magnetic modes (test)</div>' +
+      '<div class="help-row"><span class="help-desc">Tide values are NOAA predictions. Magnetic values come from the NOAA World Magnetic Model and the EMAG2v3 crustal grid.</span></div>' +
+      '<div class="help-row"><span class="help-desc">Tide, wave and magnetic values are not for navigation.</span></div>';
     helpCard.appendChild(sec);
   }
 
@@ -522,39 +523,60 @@
   btnLines.addEventListener('click', () => { linesOn = !linesOn; applyShade(); drawLines(); });
 
   // ─── Mode switch: each mode keeps its own layer state ───
+  // Weather and Magnetic live here; other lab modes (ocean-lab.js) register through
+  // window.__galeLab.addMode with load() -> bool, enter(), leave(), escape(). One switch, one
+  // place that turns weather shading off and back on.
+  const extModes = {};
   async function setMode(next) {
     if (next === mode) return;
-    if (next === 'magnetic') {
-      const ok = await load();
-      if (!ok) return;
+    const ext = extModes[next];
+    if (next === 'magnetic') { if (!(await load())) return; }
+    else if (ext) { if (!(await ext.load())) return; }
+    else if (next !== 'weather') return;
+    // Leave the current mode.
+    if (mode === 'magnetic') { document.body.classList.remove('lab-mag'); closeCard(); }
+    else if (extModes[mode]) extModes[mode].leave();
+    if (mode === 'weather') {
       // Turn weather shading off through its own buttons, remember what was on.
-      savedWeather = [...document.querySelectorAll('.sidebar .layer-btn.active:not(.mag-ctl)')];
+      savedWeather = [...document.querySelectorAll('.sidebar .layer-btn.active:not(.mag-ctl):not(.ocean-ctl)')];
       savedWeather.forEach(b => b.click());
       const dr = document.getElementById('forecastDrawer');
       if (dr) { dr.classList.remove('open'); dr.setAttribute('aria-hidden', 'true'); }
-      mode = 'magnetic';
-      document.body.classList.add('lab-mag');
-      loadCrust();
-    } else {
-      mode = 'weather';
-      document.body.classList.remove('lab-mag');
-      closeCard();
+    }
+    mode = next;
+    window.__galeLabMode = mode;
+    document.body.classList.toggle('lab-alt', mode !== 'weather');
+    if (mode === 'weather') {
       if (savedWeather) savedWeather.forEach(b => { if (!b.classList.contains('active')) b.click(); });
       savedWeather = null;
-    }
-    window.__galeLabMode = mode;
+    } else if (mode === 'magnetic') {
+      document.body.classList.add('lab-mag');
+      loadCrust();
+    } else ext.enter();
     modes.querySelectorAll('button').forEach(b => b.setAttribute('aria-checked', String(b.dataset.mode === mode)));
     applyShade();
     drawLines();
     if (mode === 'magnetic' && !expired()) drawLegend();
   }
-  modes.querySelectorAll('button').forEach(b => b.addEventListener('click', () => setMode(b.dataset.mode)));
+  modes.addEventListener('click', (e) => { const b = e.target.closest('button[data-mode]'); if (b) setMode(b.dataset.mode); });
+  window.__galeLab = {
+    // label: button text; before: id of the mode button it sits in front of. Returns the button.
+    addMode(id, label, handlers, before) {
+      const b = document.createElement('button');
+      b.setAttribute('role', 'radio'); b.setAttribute('aria-checked', 'false');
+      b.dataset.mode = id; b.textContent = label;
+      modes.insertBefore(b, before ? modes.querySelector(`[data-mode="${before}"]`) : null);
+      extModes[id] = handlers;
+      return b;
+    },
+    setMode, mode: () => mode
+  };
 
-  // Weather layer shortcuts (R, T, W, P, S, E, J, A) would repaint weather under the magnetic
-  // shading; in Magnetic mode they are held back. Escape still closes the card.
+  // Weather layer shortcuts (R, T, W, P, S, E, J, A) would repaint weather under a lab mode's
+  // layers; outside Weather they are held back. Escape still closes the open card.
   window.addEventListener('keydown', (e) => {
-    if (mode !== 'magnetic' || e.target.tagName === 'INPUT') return;
-    if (e.key === 'Escape') { closeCard(); return; }
+    if (mode === 'weather' || e.target.tagName === 'INPUT') return;
+    if (e.key === 'Escape') { if (mode === 'magnetic') closeCard(); else if (extModes[mode]) extModes[mode].escape(); return; }
     if (/^[rtwpseja]$/i.test(e.key)) e.stopPropagation();
   }, true);
 
